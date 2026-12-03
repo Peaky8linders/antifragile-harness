@@ -27,7 +27,12 @@ from scanner.founder_triage import (
 )
 from scanner.mcp_server import tool_remediation_loop
 from scanner.models import DiscoveredComponent, ScanResult
-from scanner.paths import is_engine_output, is_unfinished_scaffold, walk_project_files
+from scanner.paths import (
+    is_engine_output,
+    is_tool_managed_dir,
+    is_unfinished_scaffold,
+    walk_project_files,
+)
 from scanner.sarif import write_sarif
 from scanner.settings import save_settings
 from scanner.suppressions import load_rules
@@ -139,6 +144,65 @@ def test_symlinked_files_outside_the_root_are_not_read(tmp_path: Path) -> None:
     assert "linked.py" not in names
     assert "inside_link.py" in names, "a link that stays inside the project is fine"
     assert not any("secret" in c.name.lower() for c in scan_project(root).components)
+
+
+# ─── Caches and toolchains inside the checkout are not the project ──────────
+
+CACHE_TAG = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag.\n"
+
+
+def _walked(root: Path) -> set[str]:
+    return {p.relative_to(root).as_posix() for p in walk_project_files(root)}
+
+
+@pytest.mark.parametrize(
+    ("folder", "marker", "marker_content"),
+    [
+        ("pkg-cache", "CACHEDIR.TAG", CACHE_TAG),
+        ("env-3.14", "pyvenv.cfg", "home = C:\\Python314\n"),
+        ("toolchain", ".gitignore", "*\n"),
+        ("uploads", ".gitignore", "# runtime data\n*\n!.gitignore\n"),
+    ],
+)
+def test_tool_managed_folders_are_skipped_whatever_they_are_called(
+    tmp_path: Path, folder: str, marker: str, marker_content: str
+) -> None:
+    """legit-ai kept 51,800 text files of uv cache and Python in its checkout."""
+    root = _project(tmp_path, {
+        f"{folder}/{marker}": marker_content,
+        f"{folder}/leak.py": API_KEY_LINE,
+        f"{folder}/deep/er/agent.py": CHATBOT,
+    })
+    clean = scan_project(root)
+
+    assert not any(path.startswith(folder) for path in _walked(root))
+    assert clean.total_files == 2
+    assert not any((c.file_path or "").startswith(folder) for c in clean.components)
+
+
+def test_ordinary_folders_with_similar_files_are_still_scanned(tmp_path: Path) -> None:
+    root = _project(tmp_path, {
+        "src/.gitignore": "*.log\n__pycache__/\n",
+        "src/main.py": "X = 1\n",
+        "notes/CACHEDIR.TAG": "not the standard signature\n",
+        "notes/todo.md": "# Todo\n",
+        "pkg/.gitignore": "*\n!keep_me.py\n",
+        "pkg/keep_me.py": "Y = 2\n",
+    })
+    assert {"src/main.py", "notes/todo.md", "pkg/keep_me.py"} <= _walked(root)
+    assert not is_tool_managed_dir(root / "src", [".gitignore", "main.py"])
+
+
+def test_the_folder_you_ask_for_is_scanned_even_if_it_is_tool_managed(tmp_path: Path) -> None:
+    root = _project(tmp_path, {".gitignore": "*\n", "pyvenv.cfg": "home = x\n"})
+    assert "app.py" in _walked(root)
+    assert scan_project(root).is_ai_system
+
+
+@pytest.mark.parametrize("folder", [".uv-cache", ".uv-python", ".cache", ".pnpm-store", ".gradle", ".terraform"])
+def test_known_cache_folders_are_skipped_by_name(tmp_path: Path, folder: str) -> None:
+    root = _project(tmp_path, {f"{folder}/archive/leak.py": API_KEY_LINE})
+    assert not any(path.startswith(folder) for path in _walked(root))
 
 
 # ─── Founder triage ─────────────────────────────────────────────────────────

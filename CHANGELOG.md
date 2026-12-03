@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — scans of large repositories
+
+Found by scanning a real 37 MB repository.
+
+- **Package caches are no longer scanned.** One checkout held 51,800 text files
+  (661 MB) of `.uv-cache` and `.uv-python`, all read into memory. The scanner
+  now skips caches, virtual environments and toolchains by name and by the
+  marker file their tool leaves (`CACHEDIR.TAG`, `pyvenv.cfg`, or a
+  `.gitignore` that ignores the whole folder). The folder you ask to scan is
+  always scanned.
+- **Scans are about 13 times faster.** The checks took 884 seconds on that
+  repository and now take 68, with the same findings. Patterns are matched
+  only on lines that contain the literal text they require.
+- **Reports are reproducible.** Two checks picked their evidence file from an
+  unordered set, so the same project could name different files on different
+  runs.
+
 ## [0.18.0] - 2026-12-03
 
 ### Fixed — a fix run can no longer fake a score

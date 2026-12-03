@@ -143,7 +143,7 @@ def analyze_adversarial_robustness(ctx: AnalyzerContext) -> AnalyzerResult:
             id="ar-adversarial-framework", category="adversarial_robustness",
             title="Adversarial testing framework detected",
             description=f"Project uses adversarial ML testing: {', '.join(detected_frameworks[:3])}.",
-            file_path=list(evidence_files)[0] if evidence_files else "unknown",
+            file_path=min(evidence_files) if evidence_files else "unknown",
             confidence=0.9,
             compliance_impact="positive",
             compliance_dimensions=["security", "risk_mgmt"],
@@ -239,7 +239,7 @@ def analyze_adversarial_robustness(ctx: AnalyzerContext) -> AnalyzerResult:
                 id="ar-input-validation-model", category="adversarial_robustness",
                 title="Input validation on model endpoints",
                 description="Model/inference endpoints have input validation (schema, bounds, or sanitization).",
-                file_path=list(validated_model_files)[0], confidence=0.8,
+                file_path=min(validated_model_files), confidence=0.8,
                 compliance_impact="positive",
                 compliance_dimensions=["security"],
                 evidence_snippet=input_val_matches[0][1],
@@ -278,7 +278,7 @@ def analyze_adversarial_robustness(ctx: AnalyzerContext) -> AnalyzerResult:
 
     if hardening_matches:
         evidence_files.add(hardening_matches[0][0])
-        techniques = list({m[1][:50] for m in hardening_matches[:5]})
+        techniques = list(dict.fromkeys(m[1][:50] for m in hardening_matches[:5]))
         findings.append(Finding(
             id="ar-model-hardening", category="adversarial_robustness",
             title="Model hardening techniques detected",

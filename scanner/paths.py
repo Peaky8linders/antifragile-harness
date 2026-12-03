@@ -9,6 +9,9 @@ Three kinds of file are never evidence, whatever they contain:
 
 * **Excluded directories** (:data:`EXCLUDED_PATH_PARTS`) — dependencies, caches,
   build output, agent workspaces.
+* **Tool-managed directories** (:func:`is_tool_managed_dir`) — a cache, a
+  virtual environment or a downloaded toolchain under any name, recognised by
+  the marker file its tool leaves behind.
 * **The engine's own reports** (:func:`is_engine_output`) — a saved baseline, a
   sealed dossier or a SARIF export lists gap titles such as "No rate limiting",
   and reading it back as project content turned those titles into evidence: a
@@ -22,7 +25,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePath
 
 # Directory names never descended into. Matched against individual path parts
@@ -40,6 +43,12 @@ EXCLUDED_PATH_PARTS = frozenset({
     ".next", ".nuxt", ".svelte-kit", ".turbo", ".vercel", ".netlify",
     ".parcel-cache", ".angular", ".docusaurus", ".expo", "storybook-static",
     "coverage", "htmlcov", ".nyc_output", "site-packages",
+    # Package caches and toolchains kept inside the checkout. One real repo
+    # held 51,800 text files (661 MB) in `.uv-cache/` and `.uv-python/` next
+    # to 2,600 files of its own, and all of it was read into memory.
+    ".uv-cache", ".uv-python", ".cache", ".npm", ".pnpm-store", ".yarn",
+    ".gradle", ".nox", ".eggs", "__pypackages__", ".pixi", ".direnv",
+    ".terraform", ".ipynb_checkpoints", ".hypothesis", "bower_components",
     # The engine's own working folder (fix receipts, backups).
     ".antifragile-harness",
 })
@@ -55,8 +64,59 @@ def is_excluded(relative_path: PurePath | Path | str) -> bool:
     return bool(EXCLUDED_PATH_PARTS & set(PurePath(relative_path).parts))
 
 
+# Marker files a tool leaves in a directory it owns.
+_CACHE_TAG = "CACHEDIR.TAG"
+_CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+_VENV_MARKER = "pyvenv.cfg"
+_IGNORE_ALL_PATTERNS = frozenset({"*", "/*", "**"})
+_IGNORE_KEEPERS = frozenset({"!.gitignore", "!.gitkeep"})
+_MARKER_READ_BYTES = 4096
+
+
+def _read_head(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(_MARKER_READ_BYTES)
+    except OSError:
+        return b""
+
+
+def _ignores_everything(gitignore: Path) -> bool:
+    """True when a directory's own ``.gitignore`` keeps all of its content out of git."""
+    lines = {
+        line.strip()
+        for line in _read_head(gitignore).decode("utf-8", errors="replace").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    return bool(lines & _IGNORE_ALL_PATTERNS) and lines <= (_IGNORE_ALL_PATTERNS | _IGNORE_KEEPERS)
+
+
+def is_tool_managed_dir(directory: Path, filenames: Iterable[str]) -> bool:
+    """True for a cache, virtual environment or toolchain, whatever it is called.
+
+    A name list cannot keep up with every tool, and users rename these folders
+    (`env/`, `.venv-3.14/`, `uv-cache/`). The tools mark them instead:
+
+    * ``CACHEDIR.TAG`` with the standard signature (uv, cargo, pytest, Borg);
+    * ``pyvenv.cfg`` (every Python virtual environment);
+    * a ``.gitignore`` that ignores the whole directory (uv, virtualenv, ruff,
+      mypy and pytest write one; people use it for upload and log folders).
+
+    None of it is the project's own source, so none of it is evidence.
+    """
+    names = set(filenames)
+    if _VENV_MARKER in names:
+        return True
+    if _CACHE_TAG in names and _read_head(directory / _CACHE_TAG).startswith(_CACHE_TAG_SIGNATURE):
+        return True
+    return ".gitignore" in names and _ignores_everything(directory / ".gitignore")
+
+
 def walk_project_files(root: Path) -> Iterator[Path]:
     """Yield regular files under ``root``, never descending into excluded dirs.
+
+    Tool-managed directories (:func:`is_tool_managed_dir`) are skipped too,
+    except the root itself: a folder the user asked to scan is always scanned.
 
     ``Path.rglob("*")`` enumerated every file inside ``.venv/``, ``.git/`` and
     caches before ``is_excluded`` threw them away — tens of thousands of stat
@@ -74,6 +134,9 @@ def walk_project_files(root: Path) -> Iterator[Path]:
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
         rel_dir = current.relative_to(root)
+        if rel_dir.parts and is_tool_managed_dir(current, filenames):
+            dirnames[:] = []
+            continue
         dirnames[:] = sorted(d for d in dirnames if not is_excluded(rel_dir / d))
         for name in sorted(filenames):
             candidate = current / name

@@ -122,7 +122,7 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
                 id="ac-validation-gate", category="agent_cascade",
                 title="Inter-step validation gates detected",
                 description="Validation/checking logic found in agent chain files. Outputs are verified between steps.",
-                file_path=list(validated_agent_files)[0], confidence=0.8,
+                file_path=min(validated_agent_files), confidence=0.8,
                 compliance_impact="positive",
                 compliance_dimensions=["risk_mgmt", "human_oversight"],
                 evidence_snippet=validation_matches[0][1],
@@ -200,7 +200,7 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
     if has_agent_chains:
         agent_files_set = {m[0] for m in agent_framework_files}
         swallowed_in_agents: list[tuple[str, str]] = []
-        for path in agent_files_set:
+        for path in sorted(agent_files_set):
             content = ctx.files.get(path, "")
             lines = content.split("\n")
             for i, line in enumerate(lines):

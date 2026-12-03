@@ -39,7 +39,10 @@ from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
     Finding,
+    fold_text,
     is_test_path,
+    may_contain_match,
+    required_literals,
 )
 from scanner.data.agentic_taxonomy import CompoundRiskType, ThreatCategory
 from scanner.data.role_obligations import (
@@ -110,12 +113,22 @@ _OVERSIGHT_GATE_PATTERNS = [
 _MAX_TRIFECTA_FINDINGS = 25
 
 
-def _has_match(content: str, patterns: list[str]) -> tuple[bool, str]:
-    """Return (matched?, first_matching_line)."""
+def _has_match(content: str, patterns: list[str], folded: str | None = None) -> tuple[bool, str]:
+    """Return (matched?, first_matching_line).
+
+    ``folded`` is ``fold_text(content)``. With it, a pattern whose required
+    literal text is nowhere in the file is skipped without running the regex:
+    the result is the same, and on a large repository the regex engine was
+    35 seconds of this analyzer.
+    """
     for pattern in patterns:
         try:
             compiled = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
         except re.error:
+            continue
+        if folded is not None and not may_contain_match(
+            required_literals(pattern, re.IGNORECASE | re.MULTILINE), folded
+        ):
             continue
         match = compiled.search(content)
         if match:
@@ -156,16 +169,21 @@ def analyze_lethal_trifecta(ctx: AnalyzerContext) -> AnalyzerResult:
         ):
             continue
 
-        a_match, a_line = _has_match(content, _UNTRUSTED_INPUT_PATTERNS)
-        b_match, b_line = _has_match(content, _SENSITIVE_DATA_PATTERNS)
-        c_match, c_line = _has_match(content, _AUTONOMOUS_ACTION_PATTERNS)
+        folded = fold_text(content)
+        a_match, a_line = _has_match(content, _UNTRUSTED_INPUT_PATTERNS, folded)
+        if not a_match:
+            continue
+        b_match, b_line = _has_match(content, _SENSITIVE_DATA_PATTERNS, folded)
+        if not b_match:
+            continue
+        c_match, c_line = _has_match(content, _AUTONOMOUS_ACTION_PATTERNS, folded)
 
         # Need all three legs present in the same file.
         if not (a_match and b_match and c_match):
             continue
 
         # Oversight gate present? If yes, classify as positive (mitigated).
-        gate_match, gate_line = _has_match(content, _OVERSIGHT_GATE_PATTERNS)
+        gate_match, gate_line = _has_match(content, _OVERSIGHT_GATE_PATTERNS, folded)
         evidence_files.add(path)
 
         if gate_match:
