@@ -4,10 +4,25 @@ Exclusions apply to components **below the scan root**, never to its ancestors.
 A project that happens to live under `.hidden/`, `build/`, `.venv/` or a Claude
 worktree is still the project the user asked to scan; matching absolute parts
 used to disqualify every file in it and produce an empty, zero-file report.
+
+Three kinds of file are never evidence, whatever they contain:
+
+* **Excluded directories** (:data:`EXCLUDED_PATH_PARTS`) — dependencies, caches,
+  build output, agent workspaces.
+* **The engine's own reports** (:func:`is_engine_output`) — a saved baseline, a
+  sealed dossier or a SARIF export lists gap titles such as "No rate limiting",
+  and reading it back as project content turned those titles into evidence: a
+  two-file project went from 8.7% to 24.3% just by saving a baseline.
+* **Unfinished scaffolds** (:func:`is_unfinished_scaffold`) — starter files the
+  fix loop wrote and nobody has completed yet. They are listed in the scan
+  result but analysed only once their marker line is removed.
 """
 
 from __future__ import annotations
 
+import os
+import re
+from collections.abc import Iterator
 from pathlib import Path, PurePath
 
 # Directory names never descended into. Matched against individual path parts
@@ -25,6 +40,8 @@ EXCLUDED_PATH_PARTS = frozenset({
     ".next", ".nuxt", ".svelte-kit", ".turbo", ".vercel", ".netlify",
     ".parcel-cache", ".angular", ".docusaurus", ".expo", "storybook-static",
     "coverage", "htmlcov", ".nyc_output", "site-packages",
+    # The engine's own working folder (fix receipts, backups).
+    ".antifragile-harness",
 })
 
 
@@ -36,3 +53,107 @@ def is_excluded(relative_path: PurePath | Path | str) -> bool:
     the entire project.
     """
     return bool(EXCLUDED_PATH_PARTS & set(PurePath(relative_path).parts))
+
+
+def walk_project_files(root: Path) -> Iterator[Path]:
+    """Yield regular files under ``root``, never descending into excluded dirs.
+
+    ``Path.rglob("*")`` enumerated every file inside ``.venv/``, ``.git/`` and
+    caches before ``is_excluded`` threw them away — tens of thousands of stat
+    calls on a typical Python checkout. ``os.walk`` lets us prune those
+    directories in place. Symlinked directories are not followed, and a
+    symlinked *file* is yielded only when it resolves inside ``root``: a
+    `notes.txt -> ~/.aws/credentials` link in an untrusted checkout must not
+    pull outside content into a scan. Traversal order is sorted so scans stay
+    deterministic across platforms.
+    """
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(root)
+        dirnames[:] = sorted(d for d in dirnames if not is_excluded(rel_dir / d))
+        for name in sorted(filenames):
+            candidate = current / name
+            if candidate.is_symlink():
+                try:
+                    if not candidate.resolve().is_relative_to(root_resolved):
+                        continue
+                except OSError:
+                    continue
+            if candidate.is_file():
+                yield candidate
+
+
+# ─── The engine's own reports ───────────────────────────────────────────────
+
+# Default file names of everything the CLI and the MCP tools write.
+ENGINE_OUTPUT_NAMES = frozenset({
+    ".eu-ai-act-baseline.json",
+    ".antifragile-baseline.json",
+    "compliance-dossier.json",
+    "eu-ai-act.sarif.json",
+    "context-graph.html",
+})
+_REPORT_SUFFIXES = (".json", ".sarif")
+
+
+def is_engine_output(name: str, content: str | None = None) -> bool:
+    """True for a report this engine (or another scanner) wrote, not project source.
+
+    Recognised by its default file name and, for JSON under any name, by its
+    shape: a sealed dossier, a baseline snapshot, or a SARIF document (ours or
+    one exported by Semgrep, CodeQL and the like — a findings report is never
+    evidence about the project's own controls).
+    """
+    low = name.lower()
+    if low in ENGINE_OUTPUT_NAMES or low.endswith((".sarif", ".sarif.json")):
+        return True
+    if content is None or not low.endswith(_REPORT_SUFFIXES):
+        return False
+    head = content[:4000]
+    if '"dossier_integrity_hash"' in content and '"dossier_id"' in head:
+        return True
+    if '"schema_version"' in head and '"overall_score"' in head and '"dimension_scores"' in content:
+        return True
+    return '"runs"' in head and '"version": "2.1.0"' in head
+
+
+# ─── Unfinished scaffolds ────────────────────────────────────────────────────
+
+SCAFFOLD_MARKER = "antifragile-harness:scaffold"
+PLACEHOLDER_PREFIX = "<FILL IN:"
+
+# The marker counts only as a comment near the top of a file, so a document or
+# a source file that merely *mentions* the convention is still scanned.
+_SCAFFOLD_HEAD_CHARS = 2000
+_SCAFFOLD_LINE_RE = re.compile(
+    r"^[ \t]*(?:#|//|<!--|;)[ \t]*" + re.escape(SCAFFOLD_MARKER) + r"\b", re.MULTILINE
+)
+# A whole line that is nothing but a placeholder, as the generated templates
+# write them. `<FILL IN: ...>` quoted inside a sentence or a table is a mention.
+_PLACEHOLDER_LINE_RE = re.compile(r"^[ \t]*<FILL IN:[^>\n]*>[ \t]*$", re.MULTILINE)
+_TEMPLATE_SUFFIXES = (".md", ".mdx", ".rst", ".txt", ".adoc")
+
+
+def scaffold_marker_line(comment_prefix: str, hint: str) -> str:
+    """The marker line a generated starter file begins with."""
+    closing = " -->" if comment_prefix == "<!--" else ""
+    return f"{comment_prefix} {SCAFFOLD_MARKER} - {hint}{closing}\n"
+
+
+def is_unfinished_scaffold(relative_path: str, content: str) -> bool:
+    """True for a generated starter file that has not been completed yet.
+
+    Either the file still starts with its ``antifragile-harness:scaffold``
+    marker comment, or it is a document that still has ``<FILL IN: ...>``
+    placeholder lines. Such a file is no evidence of anything: counting it let
+    the fix loop close a gap by writing a file nobody had wired in.
+    """
+    if _SCAFFOLD_LINE_RE.search(content[:_SCAFFOLD_HEAD_CHARS]):
+        return True
+    return relative_path.lower().endswith(_TEMPLATE_SUFFIXES) and bool(
+        _PLACEHOLDER_LINE_RE.search(content)
+    )

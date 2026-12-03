@@ -17,9 +17,10 @@ from scanner.analyzers._base import (
     _cached_ast,
     any_file_contains,
     has_file,
+    is_test_path,
     parse_python_classes,
     product_files,
-    search_files,
+    search_code_files,
     search_files_with_lines,
 )
 
@@ -74,6 +75,50 @@ def _is_secret_false_positive(path: str, line: str) -> bool:
         if any(ch.isspace() for ch in value) or _IDENTIFIER_VALUE_RE.fullmatch(value):
             return True
     return False
+
+
+# Dependency manifests name a control's library (`slowapi`, `PyJWT`,
+# `express-rate-limit`) without any code line, so they count next to code.
+_MANIFEST_NAMES = frozenset({
+    "requirements.txt", "requirements-dev.txt", "requirements.in", "pipfile",
+    "package.json", "go.mod", "cargo.toml", "gemfile", "build.gradle", "pom.xml",
+})
+_EXAMPLE_NAME_RE = re.compile(r"(^|[._-])(example|sample)s?([._-]|$)", re.IGNORECASE)
+
+
+def _is_non_product_secret_path(path: str) -> bool:
+    """Test code, example trees and `*.example.*` files hold demo credentials.
+
+    This was `"test" in path or "example" in path`, a substring test that also
+    skipped `latest_config.py`, `contest/settings.py` and `attestation.py`, so
+    real keys in ordinary product files went unreported.
+    """
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return is_test_path(path) or bool(_EXAMPLE_NAME_RE.search(name))
+
+
+def _search_code_or_manifest(ctx: AnalyzerContext, pattern: str) -> list[tuple[str, str]]:
+    """Positive-evidence search over code, config and dependency manifests only.
+
+    Prose never proves a control: a README with a docs link used to yield
+    "TLS/HTTPS configuration detected", and the word "permission" in it
+    "Role-based access control detected" with a 100% access-control score.
+    String literals stay searchable (an `https://` endpoint lives in one).
+    """
+    results = search_code_files(ctx, pattern, mask_strings=False)
+    try:
+        compiled = re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return results
+    seen = {path for path, _ in results}
+    for path, content in product_files(ctx):
+        if path in seen or path.replace("\\", "/").rsplit("/", 1)[-1].lower() not in _MANIFEST_NAMES:
+            continue
+        for line in content.split("\n"):
+            if compiled.search(line):
+                results.append((path, line.strip()[:200]))
+                break
+    return results
 
 
 def _find_unsafe_deserialization(ctx: AnalyzerContext) -> list[tuple[str, int, str, str]]:
@@ -156,7 +201,7 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
         (r"@login_required|@authenticated", "Auth decorator"),
     ]
     for pat, desc in auth_patterns:
-        matches = search_files(ctx, pat)
+        matches = _search_code_or_manifest(ctx, pat)
         if matches:
             evidence_files.add(matches[0][0])
             findings.append(Finding(
@@ -172,7 +217,7 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
             break
 
     # 2. Secrets management
-    vault_matches = search_files(ctx, r"vault|aws.*secrets.*manager|SecretStr|dotenv|environ\.get")
+    vault_matches = _search_code_or_manifest(ctx, r"vault|aws.*secrets.*manager|SecretStr|dotenv|environ\.get")
     gitignore_has_env = False
     for gi in has_file(ctx, r"\.gitignore$"):
         content = ctx.files.get(gi, "")
@@ -216,7 +261,7 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
         ))
 
     # 4. RBAC
-    rbac_matches = search_files(ctx, r"rbac|role.*based|permission|@requires_role|has_permission")
+    rbac_matches = _search_code_or_manifest(ctx, r"rbac|role.*based|permission|@requires_role|has_permission")
     if rbac_matches:
         findings.append(Finding(
             id="sec-rbac", category="security_controls",
@@ -230,7 +275,7 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
         ))
 
     # 5. Rate limiting
-    rate_matches = search_files(ctx, r"slowapi|ratelimit|rate.limit|throttle|RateLimiter")
+    rate_matches = _search_code_or_manifest(ctx, r"slowapi|ratelimit|rate.limit|throttle|RateLimiter")
     if rate_matches:
         findings.append(Finding(
             id="sec-rate-limit", category="security_controls",
@@ -243,7 +288,7 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
         ))
 
     # 6. TLS/HTTPS
-    tls_matches = search_files(ctx, r"ssl_context|certfile|https://|TLSv|ssl\.create_default_context")
+    tls_matches = _search_code_or_manifest(ctx, r"ssl_context|certfile|https://|TLSv|ssl\.create_default_context")
     if tls_matches:
         findings.append(Finding(
             id="sec-tls", category="security_controls",
@@ -281,7 +326,7 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
         line_matches = search_files_with_lines(ctx, pat)
         real_matches = [
             m for m in line_matches
-            if "test" not in m[0].lower() and "example" not in m[0].lower()
+            if not _is_non_product_secret_path(m[0])
             and not _is_secret_false_positive(m[0], m[2])
         ]
         for path, line_no, _matched, pattern in real_matches[:3]:
@@ -333,7 +378,7 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
     for path, line_no, text, pattern in search_files_with_lines(
         ctx, _REQUESTS_CALL_PATTERN, max_matches_per_file=5
     ):
-        if not path.endswith(".py") or "test" in path.lower():
+        if not path.endswith(".py") or is_test_path(path):
             continue
         stripped = text.lstrip()
         if stripped.startswith("#") or "search_files" in text or "_PATTERNS" in text:

@@ -5,6 +5,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — a fix run can no longer fake a score
+
+- The fix loop used to count its own stubs as evidence. On a chatbot with no AI
+  notice, `--apply` wrote an unused constants file, Art. 50 transparency went
+  from 0% to 100% and the founder brief showed no ship-blockers, while users
+  still saw no disclosure.
+  - Generated files are now **starter files**. Each starts with an
+    `antifragile-harness:scaffold` line, and the scanner ignores a marked file,
+    and any document that still has `<FILL IN: ...>` lines, until someone
+    finishes it and deletes the line.
+  - Scan results, the founder brief and the reports list the starter files
+    that are still waiting.
+  - Starter content no longer claims anything it does not do: the no-op C2PA
+    function, the always-true tests and the invented version pin are gone.
+- Saving a baseline, a dossier or a SARIF report into a project no longer
+  changes the next scan. The scanner read those files back as evidence; a
+  two-file project went from 8.7% to 24.3% just by running `--save-baseline`.
+- The founder brief no longer sorts paperwork into "fix before shipping"
+  because a title or code line contains "source", "enforce" or "retrieval(".
+  The keywords `rce`, `eval(` and the rest now match whole words.
+- A check that crashes is reported. If one of the three AI-system detectors
+  fails, the result says the scope could not be determined, where it used to
+  say that no AI system was found and the Act does not apply.
+- Hardcoded secrets are reported in files such as `latest_config.py` and
+  `contest/settings.py`. The filter skipped any path containing "test" or
+  "example".
+- A README no longer counts as a security control. A docs link produced "TLS
+  configuration detected" and the word "permission" a 100% access-control
+  score; these checks now read code, configuration and dependency manifests.
+- The dossier lists a digest for every scanned file. It used to list only
+  files that had a finding (one in four on a small project), and it could list
+  a file outside the project when an ingested report pointed there.
+- A symlinked file that points outside the project is not read.
+- `antifragile-scan --fix` no longer prints "0.0%" for a project that is not
+  an AI system, and reports a clean error when the path is a file.
+- Refused fixes are reported as skipped, with the reason. They were counted
+  as "regressions avoided".
+- The fix plan no longer proposes a file that already exists, or a Dockerfile
+  as the answer to a security gap.
+- Saving a setting keeps the suppressions of a pre-rename
+  `.eu-ai-act-scanner.toml`.
+- High-risk vertical hints no longer fire on file names like
+  `resume_training.py` or `diagnostics/`.
+
+### Added — fix actions in three plans
+
+- Scanning, the brief, every report and all 13 MCP tools stay free. The fix
+  actions come in three plans:
+  - **Free**: a fix plan for every gap, and three starter files per run.
+  - **Pro**: real fixes applied automatically, and every starter file.
+  - **Team**: also a receipt per change, sealed into the dossier, and a CI gate.
+- Real fixes edit the project so a gap is gone: least-privilege
+  `.claude/settings.json`, `.env` kept out of git, and timeouts on outbound
+  `requests` calls. Each is re-scanned and rolled back, byte for byte, unless
+  its gap is no longer reported and no score dropped. On the free plan the
+  plan shows what each one would change.
+- Licenses are signed keys checked on the user's machine (Ed25519). There is
+  no activation server and still no telemetry. `antifragile-scan --activate
+  KEY` saves a key, `--license` shows the plan in effect, and CI reads
+  `ANTIFRAGILE_HARNESS_LICENSE`. A key is never read from a project file.
+- `scripts/license_tool.py` creates the vendor's signing key and issues keys.
+- `--gate` (Team) exits 1 when the scan has fix-before-shipping items, or with
+  `--gate new-gaps --diff-baseline` when a gap is not in the baseline.
+- The `remediation_loop` MCP tool takes `profile` and defaults to the startup
+  order, so the live Art. 50 duty leads the plan instead of 2027 paperwork.
+- The engine now lists `cryptography` as a dependency. It was already
+  installed with the MCP SDK.
+
 ## [0.17.0] - 2026-11-25
 
 ### Added — Cyber Resilience Act, first slice

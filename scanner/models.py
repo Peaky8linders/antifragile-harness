@@ -157,3 +157,12 @@ class ScanResult(BaseModel):
     suppression_rules: list[SuppressionRule] = Field(default_factory=list)
     # ``[[suppress]]`` entries that were ignored, each with the reason.
     suppression_problems: list[str] = Field(default_factory=list)
+    # Starter files the fix loop wrote that nobody has completed yet (they still
+    # carry the ``antifragile-harness:scaffold`` marker, or a document still has
+    # ``<FILL IN: ...>`` lines). They are not analysed and never count as
+    # evidence; see scanner.paths.is_unfinished_scaffold.
+    pending_scaffolds: list[str] = Field(default_factory=list)
+    # Ids of analyzers that raised during this scan. Their findings are missing,
+    # so the result is incomplete; when a scope detector is among them,
+    # ``is_ai_system`` False is not a reliable conclusion (see ``scope_note``).
+    analyzer_errors: list[str] = Field(default_factory=list)

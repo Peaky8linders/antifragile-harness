@@ -140,7 +140,7 @@ Or the one-line Claude Code versions:
 - **Incident-grounded gaps.** Each gap links to documented real-world incidents (OWASP/MITRE/NIST IDs + mitigations) — evidence input for Art. 9 risk management and Art. 72 post-market monitoring.
 - **Role-aware obligations & Digital Omnibus applicability.** Deterministic provider / deployer / GPAI-provider inference scopes which articles *you* actually owe, backed by `regulatory_applicability` for exact as-of dates under Regulation (EU) 2026/1744.
 - **Local-first, offline by default.** Pure static analysis, no network, no telemetry. Semantic review happens in *your* Claude Code session or MCP client — never a headless credential wrapper.
-- **Closed loop with a regression guard & local baselines.** `antifragile-fix` (`--fix --startup` or regulatory profile) proposes deterministic fixes, applies them, re-scans, and **reverts anything that regresses any dimension**. Track progress per PR with `--save-baseline` / `--diff-baseline`.
+- **Fixes that cannot fake a score.** `antifragile-fix` (`--fix --startup` or regulatory profile) plans a fix for every gap. The starter files it writes are marked, and the scanner ignores them until you finish them, so a score only moves when the product changes. Real fixes (Pro) are re-scanned and **rolled back unless their gap is actually gone**. Track progress per PR with `--save-baseline` / `--diff-baseline`.
 
 ---
 
@@ -264,9 +264,44 @@ for inc in incidents_for_article("art15", limit=3):
 fix = run_fix_loop("./my-app", apply=False, profile="startup")  # dry-run plan; --apply to write
 ```
 
-**CLI:** `antifragile-scan ./my-app --founder` · `--markdown` · `--article art50` · `--cross-framework` · `--sarif [FILE]` · `--ingest-sarif FILE` · `--ingest-compliance-api FILE` · `--ingest-claude-security FILE` · `--save-baseline [FILE]` · `--diff-baseline [FILE]` · `--fix [--startup] [--apply]` · `--benchmark` · `--incidents art15` · `--ask "…"` · `--dossier` · `--graph` · `--settings` / `--set mode=assisted` · `--cra` · `--cra-clock TIME --cra-event EVENT`
+**CLI:** `antifragile-scan ./my-app --founder` · `--markdown` · `--article art50` · `--cross-framework` · `--sarif [FILE]` · `--ingest-sarif FILE` · `--ingest-compliance-api FILE` · `--ingest-claude-security FILE` · `--save-baseline [FILE]` · `--diff-baseline [FILE]` · `--fix [--startup] [--apply]` · `--benchmark` · `--incidents art15` · `--ask "…"` · `--dossier` · `--graph` · `--settings` / `--set mode=assisted` · `--cra` · `--cra-clock TIME --cra-event EVENT` · `--license` / `--activate KEY` · `--gate [ship-now|new-gaps]`
 
 ---
+
+## Plans
+
+Scanning, the founder brief, every report and all 13 MCP tools are free and open source. Three
+plans differ only in what the **fix actions** do for you:
+
+| | Free | Pro | Team |
+|---|---|---|---|
+| Fix plan for every gap (what, where, how to check) | ✓ | ✓ | ✓ |
+| Starter files written per run | 3 | all | all |
+| Real fixes applied for you, each re-scanned and rolled back unless its gap closes | – | ✓ | ✓ |
+| A receipt per change, sealed into the dossier | – | – | ✓ |
+| CI gate (`--gate`) that fails a build on ship-blockers or new gaps | – | – | ✓ |
+
+- **Starter files** are new files you still have to finish: an AI-disclosure helper, an audit-log
+  helper, a model card template. Each one starts with an `antifragile-harness:scaffold` line, and
+  the scanner ignores it until you wire it in (or fill it in) and delete that line. A starter file
+  never raises a score on its own.
+- **Real fixes** edit your own configuration or code so a gap is gone: least-privilege
+  `.claude/settings.json`, `.env` kept out of git, timeouts on outbound HTTP calls. On the free
+  plan the fix plan shows exactly what each one would change, so you can make the edit yourself.
+- **Receipts** go to `.antifragile-harness/fix-receipts.jsonl` in your project: what changed, the
+  file's SHA-256 before and after, and the score on either side.
+
+A license is a signed key that the engine checks **on your machine**. There is no activation
+server, no usage reporting and no telemetry on any plan.
+
+```bash
+antifragile-scan --activate AFH1.xxxxx.yyyyy   # verify and save the key in your user config
+antifragile-scan --license                      # show the plan in effect
+```
+
+In CI, set the key as the `ANTIFRAGILE_HARNESS_LICENSE` environment variable. A key is never read
+from a project file, so it cannot be committed by accident. Pro and Team keys are issued by the
+maintainer: open an issue titled `[license]` on this repository to ask for one.
 
 ## What the output means
 

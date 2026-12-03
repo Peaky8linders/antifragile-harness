@@ -32,7 +32,9 @@ from scanner.models import DiscoveredComponent, ScanResult
 from scanner.suppressions import first_match
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_URL_RE = re.compile(r"https?://[^\s\"'<>()]+")
+# `CreditScoring` -> `Credit_Scoring`, so camel-case names split into words too.
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_URL_RE =re.compile(r"https?://[^\s\"'<>()]+")
 
 _ROLE_PLAIN_ENGLISH: dict[str, str] = {
     "deployer": (
@@ -93,10 +95,16 @@ _DEPLOYER_VENDOR_CONTRACT_CHECKLIST: tuple[str, ...] = (
     ),
 )
 
+# Matched at the start of a word after the text is normalised to
+# `lower_snake_case`, so `hiring_pipeline` and `Recruiting` match but
+# `resume_training.py`, `diagnostics/` and this tool's own "triage" do not:
+# those three bare words flagged ordinary repositories as HR or healthcare.
 _HIGH_RISK_VERTICAL_KEYWORDS: dict[str, str] = {
     "hiring": "Employment / HR (Annex III(4))",
     "recruit": "Employment / HR (Annex III(4))",
-    "resume": "Employment / HR (Annex III(4))",
+    "resume_screen": "Employment / HR (Annex III(4))",
+    "resume_pars": "Employment / HR (Annex III(4))",
+    "resume_rank": "Employment / HR (Annex III(4))",
     "cv_screen": "Employment / HR (Annex III(4))",
     "credit_scor": "Creditworthiness / Finance (Annex III(5)(b))",
     "loan_approv": "Creditworthiness / Finance (Annex III(5)(b))",
@@ -105,8 +113,10 @@ _HIGH_RISK_VERTICAL_KEYWORDS: dict[str, str] = {
     "facial_recogn": "Biometrics (Annex III(1))",
     "medical": "Healthcare / Clinical (Annex I / III)",
     "clinical": "Healthcare / Clinical (Annex I / III)",
-    "diagnos": "Healthcare / Clinical (Annex I / III)",
-    "triage": "Healthcare / Emergency (Annex III(5)(d))",
+    "diagnosis": "Healthcare / Clinical (Annex I / III)",
+    "patient_triage": "Healthcare / Emergency (Annex III(5)(d))",
+    "emergency_triage": "Healthcare / Emergency (Annex III(5)(d))",
+    "medical_triage": "Healthcare / Emergency (Annex III(5)(d))",
     "student_grad": "Education / Assessment (Annex III(3))",
     "exam_proctor": "Education / Assessment (Annex III(3))",
     "law_enforce": "Law Enforcement (Annex III(6))",
@@ -160,6 +170,26 @@ _SHIP_NOW_KEYWORDS: tuple[str, ...] = (
     "runaway loop",
     "cascade",
 )
+
+
+
+def _token_keyword_re(keywords: tuple[str, ...]) -> re.Pattern[str]:
+    """Match any keyword as a whole token (same rule as ``sarif._HIGH_SEVERITY_RE``).
+
+    A bare substring test put paperwork gaps into "fix before shipping": ``rce``
+    matched "source" and "enforce", ``eval(`` matched "retrieval(". A boundary is
+    only required on a side where the keyword itself ends in a letter or digit,
+    so ``eval(`` and ``.mcp.json`` keep working.
+    """
+    parts = []
+    for kw in keywords:
+        left = r"(?<![a-z0-9])" if kw[0].isalnum() else ""
+        right = r"(?![a-z0-9])" if kw[-1].isalnum() else ""
+        parts.append(f"{left}{re.escape(kw)}{right}")
+    return re.compile("|".join(parts))
+
+
+_SHIP_NOW_RE = _token_keyword_re(_SHIP_NOW_KEYWORDS)
 
 _ENTERPRISE_DEAL_KEYWORDS: tuple[str, ...] = (
     "pr security review",
@@ -272,6 +302,10 @@ class FounderTriage(BaseModel):
     suppressed: list[str] = Field(default_factory=list)
     # ``[[suppress]]`` entries that were ignored, each with the reason.
     suppression_problems: list[str] = Field(default_factory=list)
+    # Starter files from a fix run that are not completed yet (not evidence).
+    pending_scaffolds: list[str] = Field(default_factory=list)
+    # Checks that failed during the scan; the plan may be missing items.
+    analyzer_errors: list[str] = Field(default_factory=list)
     summary_counts: dict[str, int] = Field(default_factory=dict)
     brief_markdown: str = ""
 
@@ -338,11 +372,11 @@ def _detect_high_risk_verticals(result: ScanResult) -> list[str]:
         " ".join(c.name for c in result.components),
         " ".join(c.file_path for c in result.components),
     ]
-    haystack = " ".join(corpus_parts).lower()
+    haystack = _SLUG_RE.sub("_", _CAMEL_BOUNDARY_RE.sub("_", " ".join(corpus_parts)).lower())
     detected: list[str] = []
     seen: set[str] = set()
     for kw, label in _HIGH_RISK_VERTICAL_KEYWORDS.items():
-        if kw in haystack and label not in seen:
+        if label not in seen and re.search(rf"(?<![a-z0-9]){re.escape(kw)}", haystack):
             seen.add(label)
             detected.append(label)
     return detected
@@ -396,7 +430,7 @@ def _classify_component_bucket(comp: DiscoveredComponent) -> Literal["ship_now",
         return "ship_now"
     if comp_type in {"mcp_toolchain", "claude_code_security", "lethal_trifecta", "agent_cascade"}:
         return "ship_now"
-    if any(kw in haystack for kw in _SHIP_NOW_KEYWORDS):
+    if _SHIP_NOW_RE.search(haystack):
         return "ship_now"
     if comp_type == "security_controls" and (severity == "high" or comp.confidence >= 0.85):
         return "ship_now"
@@ -787,7 +821,12 @@ def format_founder_brief(triage: FounderTriage) -> str:
             "",
             triage.role_plain_english,
             "",
-            "_No EU AI Act action items apply until AI/ML or agent components are added._",
+            (
+                "_No conclusion can be drawn from this scan. Re-run it, and report the failure with "
+                "`/ai-act-feedback` if it repeats._"
+                if triage.analyzer_errors
+                else "_No EU AI Act action items apply until AI/ML or agent components are added._"
+            ),
         ]
         return "\n".join(out_of_scope)
 
@@ -853,6 +892,20 @@ def format_founder_brief(triage: FounderTriage) -> str:
         lines.append("")
         more = f" (+{len(triage.suppression_problems) - 1} more)" if len(triage.suppression_problems) > 1 else ""
         lines.append(f"_Suppression ignored: {triage.suppression_problems[0]}{more}_")
+    if triage.pending_scaffolds:
+        lines.append("")
+        more = f" (+{len(triage.pending_scaffolds) - 1} more)" if len(triage.pending_scaffolds) > 1 else ""
+        lines.append(
+            f"_{len(triage.pending_scaffolds)} starter file(s) from a fix run are not finished and do not "
+            f"count as evidence yet: `{triage.pending_scaffolds[0]}`{more}. Wire each one in, then delete "
+            "its `antifragile-harness:scaffold` line._"
+        )
+    if triage.analyzer_errors:
+        lines.append("")
+        lines.append(
+            f"_Scan incomplete: the check(s) {', '.join(triage.analyzer_errors)} failed, so items may be "
+            "missing. Re-run, and report it with `/ai-act-feedback` if it repeats._"
+        )
 
     lines.append("")
     lines.append(
@@ -879,14 +932,22 @@ def build_founder_triage(
 ) -> FounderTriage:
     """Build a deterministic, founder-friendly 3-bucket compliance triage from a ``ScanResult``."""
     if not result.is_ai_system:
+        scope_unknown = bool(result.analyzer_errors) and "could not be determined" in result.scope_note
         triage = FounderTriage(
             is_ai_system=False,
-            headline="No AI/ML system detected — EU AI Act obligations do not appear to apply to this repository.",
+            headline=(
+                "Scan incomplete — whether the EU AI Act applies to this repository could not be determined."
+                if scope_unknown
+                else "No AI/ML system detected — EU AI Act obligations do not appear to apply to this repository."
+            ),
             operator_role="out_of_scope",
             role_plain_english=(
-                "No AI/ML framework, model, or agent runtime was detected, so EU AI Act "
+                result.scope_note
+                if scope_unknown
+                else "No AI/ML framework, model, or agent runtime was detected, so EU AI Act "
                 "obligations under Art. 3(1) do not appear to apply to this repository."
             ),
+            analyzer_errors=list(result.analyzer_errors) if scope_unknown else [],
             ship_now=[],
             enterprise_deals=[],
             later_2027=[],
@@ -1000,6 +1061,8 @@ def build_founder_triage(
         not_for_your_role=not_for_your_role,
         suppressed=suppressed,
         suppression_problems=list(result.suppression_problems),
+        pending_scaffolds=list(result.pending_scaffolds),
+        analyzer_errors=list(result.analyzer_errors),
         summary_counts=summary_counts,
     )
     triage.brief_markdown = format_founder_brief(triage)

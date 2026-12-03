@@ -2,7 +2,7 @@
 
 Produces an immutable, tamper-evident compliance dossier (compliance-dossier.json)
 binding:
-1. Exact SHA-256 digests of all scanned source and configuration files
+1. Exact SHA-256 digests of every scanned file (source, configuration, documents)
 2. Repository git commit and branch provenance
 3. Inferred and declared operator roles (Provider vs Deployer)
 4. Full dimension compliance scores and risk findings
@@ -36,7 +36,8 @@ from scanner.data.omnibus import (
 )
 from scanner.data.ontology import OPERATOR_ROLES, ActorRole, RiskClass
 from scanner.models import ScanResult
-from scanner.paths import is_excluded
+from scanner.paths import is_engine_output, is_excluded, walk_project_files
+from scanner.receipts import load_receipts
 
 _ROLE_ALIASES: dict[str, ActorRole] = {
     "authorized_representative": ActorRole.AUTHORISED_REPRESENTATIVE,
@@ -136,6 +137,10 @@ class ComplianceDossier(BaseModel):
     external_security_findings_count: int = 0
     file_manifest: list[FileDigest] = Field(default_factory=list)
     applied_remediations: list[str] = Field(default_factory=list)
+    # The fix loop's receipts for this project (.antifragile-harness/fix-receipts.jsonl):
+    # what each fix changed, the file's SHA-256 before and after, and the score on
+    # either side. Sealed with the rest, so the remediation history is part of the record.
+    fix_receipts: list[dict] = Field(default_factory=list)
     # Gaps the team marked not applicable ([[suppress]] in .antifragile-harness.toml),
     # as "title [path]: reason", sealed with the rest so a reviewer sees every exception.
     marked_not_applicable: list[str] = Field(default_factory=list)
@@ -191,24 +196,64 @@ def _get_git_info(root: Path) -> tuple[str, str]:
     return commit, branch
 
 
+_MAX_SNIFF_BYTES = 2 * 1024 * 1024
+
+
+def _scanned_files(root: Path) -> list[str]:
+    """Project-relative paths of every file a scan of ``root`` covers.
+
+    The manifest used to list only files that had a finding, so most of a
+    release (one file in four on a small project) had no digest and could
+    change after sealing without the dossier showing it.
+    """
+    paths: list[str] = []
+    for file_path in walk_project_files(root):
+        rel = file_path.relative_to(root)
+        if is_excluded(rel):
+            continue
+        content: str | None = None
+        if file_path.suffix.lower() in (".json", ".sarif"):
+            try:
+                if file_path.stat().st_size <= _MAX_SNIFF_BYTES:
+                    content = file_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = None
+        if is_engine_output(file_path.name, content):
+            continue
+        paths.append(str(rel).replace("\\", "/"))
+    return paths
+
+
 def _compute_manifest(root: Path, file_list: list[str]) -> list[FileDigest]:
-    """Compute SHA-256 for all scanned files."""
+    """SHA-256 of each listed file that exists **inside** ``root``.
+
+    Paths come partly from ingested reports (SARIF, Claude Security), which can
+    carry absolute or ``../`` locations; anything that resolves outside the
+    project is left out rather than hashed into the dossier.
+    """
     manifest: list[FileDigest] = []
+    root_resolved = root.resolve()
+    seen: set[str] = set()
     for rel_path in sorted(file_list):
         full_path = root / rel_path
-        if full_path.is_file():
-            try:
-                content = full_path.read_bytes()
-                h = hashlib.sha256(content).hexdigest()
-                manifest.append(
-                    FileDigest(
-                        relative_path=rel_path.replace("\\", "/"),
-                        sha256=h,
-                        size_bytes=len(content),
-                    )
-                )
-            except (OSError, PermissionError):
+        try:
+            resolved = full_path.resolve()
+            if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
                 continue
+            relative = str(resolved.relative_to(root_resolved)).replace("\\", "/")
+            if relative in seen:
+                continue
+            content = resolved.read_bytes()
+        except (OSError, ValueError):
+            continue
+        seen.add(relative)
+        manifest.append(
+            FileDigest(
+                relative_path=relative,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size_bytes=len(content),
+            )
+        )
     return manifest
 
 
@@ -231,17 +276,10 @@ def generate_dossier(
     }
     levers = [lever.impact_summary for lever in cross_proj.satisfy_once_levers[:3]]
 
-    # Compute file digests from the scan's file findings or directory files.
-    # Exclusions are relative to the root: a project under `.hidden/` must still
-    # produce a manifest (absolute matching used to drop every file).
-    file_paths = [ff.file_path for ff in scan.file_findings]
-    if not file_paths:
-        file_paths = [
-            str(p.relative_to(root_path))
-            for p in root_path.rglob("*")
-            if p.is_file() and not is_excluded(p.relative_to(root_path))
-        ]
-
+    # Digest every file the scan covers, plus the allowlisted agent-config files
+    # (`.claude/settings.json`, ...) that produced findings. Exclusions are
+    # relative to the root: a project under `.hidden/` must still get a manifest.
+    file_paths = _scanned_files(root_path) + [ff.file_path for ff in scan.file_findings if ff.file_path]
     manifest = _compute_manifest(root_path, file_paths)
 
     effective_role = scan.active_role or (
@@ -268,6 +306,10 @@ def generate_dossier(
                 or comp.component_type.lower() in ext_sources_lower
             )
 
+    receipts = load_receipts(root_path)
+    if applied_remediations is None:
+        applied_remediations = [r.one_line() for r in receipts if r.action == "fix"]
+
     dossier = ComplianceDossier(
         project_name=scan.project_name,
         git_commit=git_commit,
@@ -284,6 +326,7 @@ def generate_dossier(
         external_security_findings_count=ext_count,
         file_manifest=manifest,
         applied_remediations=applied_remediations or [],
+        fix_receipts=[r.model_dump() for r in receipts],
         marked_not_applicable=[
             f"{s.title}" + (f" [{s.file_path}]" if s.file_path else "") + f": {s.reason}"
             for s in scan.suppressed_findings

@@ -25,7 +25,9 @@ Security posture (aligned with MCP spec 2025-11-25 + 2026 hardening guidance):
   strings truncated. Unknown enum values return structured ``{"error": ...}``
   instead of raising.
 * Write-capable tools (``remediation_loop`` with ``apply=True``, dossier/graph
-  export) are annotated destructive and default to read-only dry-run.
+  export) are annotated destructive and default to read-only dry-run. Which
+  fix actions ``apply`` may take depends on the license in effect on this
+  machine (:mod:`scanner.licensing`, verified offline).
 * No network calls, no telemetry, no secrets in tool surfaces.
 
 The Claude Code plugin starts this server from its own files with uv
@@ -458,12 +460,16 @@ def tool_remediation_loop(
     apply: bool = False,
     max_iterations: int = 3,
     response_format: str = "detailed",
+    profile: str = "startup",
 ) -> dict:
-    """Run autonomous scan -> fix -> rescan remediation pipeline with regression guard.
+    """Plan fixes for the gaps in *path* and, with *apply*, carry the plan out.
 
-    When *apply* is False, returns ranked proposals and verification instructions (safe preview).
-    When *apply* is True, writes production-grade remediation artifacts and re-evaluates scores.
-    ``"concise"`` lists proposals without their file contents.
+    When *apply* is False, returns the plan: real fixes and starter files (safe preview).
+    When *apply* is True, writes up to three starter files (free plan), or applies and
+    verifies the real fixes and writes every starter file (Pro license). A starter file
+    never counts as evidence until someone completes it. *profile* orders starter files:
+    ``"startup"`` (live Art. 50 and security areas first, the default here) or
+    ``"regulatory"``. ``"concise"`` lists proposals without their file contents.
     """
     try:
         resolved = _validate_scan_path(path)
@@ -473,7 +479,12 @@ def tool_remediation_loop(
         iters = max(1, min(5, int(max_iterations)))
     except (TypeError, ValueError):
         iters = 3
-    fix_result = run_fix_loop(resolved, apply=bool(apply), max_iterations=iters)
+    chosen = _clean_str(profile, 32).lower() or "startup"
+    if chosen not in ("startup", "regulatory"):
+        return {"error": f"unknown profile {profile!r}; expected 'startup' or 'regulatory'"}
+    fix_result = run_fix_loop(
+        resolved, apply=bool(apply), max_iterations=iters, profile=chosen,  # type: ignore[arg-type]
+    )
     if not _is_detailed(response_format):
         return views.remediation_summary(fix_result)
     return fix_result.model_dump()
@@ -1213,14 +1224,16 @@ def build_server():  # noqa: ANN201  (returns MCPServer/FastMCP — type only av
         apply: bool = False,
         max_iterations: int = 3,
         response_format: Literal["concise", "detailed"] = "concise",
+        profile: Literal["startup", "regulatory"] = "startup",
     ) -> str:
-        """Plan, and optionally apply, fixes for the top compliance gaps.
+        """Plan, and optionally apply, fixes for the compliance and security gaps.
 
-        Scans, proposes fixes, re-scans and rolls back any fix that lowers another score.
-        The default is a read-only preview; apply=true writes files into the project. Concise
-        lists proposals (title, target file, why); 'detailed' includes each file's content.
+        The default is a read-only plan of real fixes and starter files. apply=true writes
+        into the project: up to three starter files on the free plan; with a Pro license the
+        real fixes too, each re-scanned and rolled back unless its gap closes. A starter file
+        is not evidence until someone completes it. 'detailed' includes each file's content.
         """
-        return _respond(tool_remediation_loop(path, apply, max_iterations, response_format))
+        return _respond(tool_remediation_loop(path, apply, max_iterations, response_format, profile))
 
     def export_sarif(
         path: str = ".",
