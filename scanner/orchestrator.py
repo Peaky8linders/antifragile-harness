@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import NamedTuple
 
 import structlog
 
@@ -266,48 +267,19 @@ def _component_details(finding: Finding) -> dict:
     return details
 
 
-def scan_project(
-    root: Path | str,
-    project_name: str | None = None,
-    *,
-    role: str | None = None,
-    deep: bool = False,
-    cross_framework: bool = False,
-    external_findings: list[Finding] | None = None,
-    external_sources: list[str] | None = None,
-) -> ScanResult:
-    """Run the full EU AI Act scanner on a project directory.
+class _ProjectFiles(NamedTuple):
+    files: dict[str, str]
+    file_list: list[str]
+    binary_files: dict[str, int]
+    languages: Counter
+    total_files: int
+    total_size: int
+    # Unfinished starter files: listed, never analysed (scanner.paths).
+    pending_scaffolds: list[str]
 
-    Args:
-        root: Path to the project root directory.
-        project_name: Display name. Defaults to the directory name.
-        role: Explicit operator role (any id in scanner.data.role_obligations.CANONICAL_ROLE_IDS);
-            scopes recommendations to the dimensions that role owes and activates
-            role-vs-codebase reconciliation in ``regulatory_perimeter``.
-        deep: Deprecated, ignored. Semantic depth now comes from the host
-            Claude Code session (assisted mode, your existing subscription)
-            or any MCP client calling the scanner over MCP.
-        cross_framework: Project findings across NIST AI RMF, ISO 42001, GDPR, OWASP.
-        external_findings: Optional pre-parsed external security/compliance findings
-            (e.g., SARIF, Claude Code Security, Claude Compliance API) to merge into
-            scores, risk indicators, file findings, and discovered components.
-        external_sources: Optional labels identifying the external sources ingested.
 
-    Returns:
-        ScanResult with architecture, compliance scores, findings, and cross-framework projections.
-    """
-    if role is not None:
-        from scanner.data.role_obligations import CANONICAL_ROLE_IDS
-        if role not in CANONICAL_ROLE_IDS:
-            raise ValueError(
-                f"Unknown operator role {role!r}; expected one of {', '.join(CANONICAL_ROLE_IDS)}"
-            )
-    root_path = Path(root).resolve()
-    if not root_path.is_dir():
-        raise ValueError(f"Not a directory: {root_path}")
-
-    name = project_name or root_path.name or "Project"
-
+def _load_project_files(root_path: Path) -> _ProjectFiles:
+    """Read the project tree once: text contents, every path, sizes and languages."""
     languages: Counter = Counter()
     total_files = 0
     total_size = 0
@@ -353,6 +325,76 @@ def scan_project(
         else:
             binary_files[rel_path] = size
 
+    return _ProjectFiles(
+        files, file_list, binary_files, languages, total_files, total_size, sorted(pending_scaffolds)
+    )
+
+
+def build_analyzer_context(root: Path | str, *, role: str | None = None) -> AnalyzerContext:
+    """The same ``AnalyzerContext`` ``scan_project`` builds, without running the analyzers.
+
+    For checks that sit outside the EU AI Act scan and its scores (``scanner.cra``).
+    """
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        raise ValueError(f"Not a directory: {root_path}")
+    loaded = _load_project_files(root_path)
+    return AnalyzerContext(
+        files=loaded.files,
+        file_list=loaded.file_list,
+        binary_files=loaded.binary_files,
+        languages=dict(loaded.languages),
+        agent_config_files=_collect_agent_config_files(root_path),
+        extracted_role=role,
+    )
+
+
+def scan_project(
+    root: Path | str,
+    project_name: str | None = None,
+    *,
+    role: str | None = None,
+    deep: bool = False,
+    cross_framework: bool = False,
+    external_findings: list[Finding] | None = None,
+    external_sources: list[str] | None = None,
+) -> ScanResult:
+    """Run the full EU AI Act scanner on a project directory.
+
+    Args:
+        root: Path to the project root directory.
+        project_name: Display name. Defaults to the directory name.
+        role: Explicit operator role (any id in scanner.data.role_obligations.CANONICAL_ROLE_IDS);
+            scopes recommendations to the dimensions that role owes and activates
+            role-vs-codebase reconciliation in ``regulatory_perimeter``.
+        deep: Deprecated, ignored. Semantic depth now comes from the host
+            Claude Code session (assisted mode, your existing subscription)
+            or any MCP client calling the scanner over MCP.
+        cross_framework: Project findings across NIST AI RMF, ISO 42001, GDPR, OWASP.
+        external_findings: Optional pre-parsed external security/compliance findings
+            (e.g., SARIF, Claude Code Security, Claude Compliance API) to merge into
+            scores, risk indicators, file findings, and discovered components.
+        external_sources: Optional labels identifying the external sources ingested.
+
+    Returns:
+        ScanResult with architecture, compliance scores, findings, and cross-framework projections.
+    """
+    if role is not None:
+        from scanner.data.role_obligations import CANONICAL_ROLE_IDS
+        if role not in CANONICAL_ROLE_IDS:
+            raise ValueError(
+                f"Unknown operator role {role!r}; expected one of {', '.join(CANONICAL_ROLE_IDS)}"
+            )
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        raise ValueError(f"Not a directory: {root_path}")
+
+    name = project_name or root_path.name or "Project"
+
+    loaded = _load_project_files(root_path)
+    files, file_list, binary_files = loaded.files, loaded.file_list, loaded.binary_files
+    languages, total_files, total_size = loaded.languages, loaded.total_files, loaded.total_size
+    pending_scaffolds = loaded.pending_scaffolds
     agent_config_files = _collect_agent_config_files(root_path)
 
     ctx = AnalyzerContext(
