@@ -97,7 +97,7 @@ def concise_scan(
     gaps and scores to those KB dimensions (an area or an article's areas).
     """
     if not result.is_ai_system:
-        return {
+        out_of_scope: dict[str, Any] = {
             "project": result.project_name,
             "is_ai_system": False,
             "scope_note": result.scope_note
@@ -105,6 +105,13 @@ def concise_scan(
             "files_scanned": result.total_files,
             "more": "No EU AI Act obligations appear to apply. Do not report a compliance percentage.",
         }
+        if result.analyzer_errors:
+            out_of_scope["analyzer_errors"] = list(result.analyzer_errors)
+            out_of_scope["more"] = (
+                "The scan is incomplete, so do not conclude that the Act does not apply. "
+                "Re-run it; do not report a compliance percentage."
+            )
+        return out_of_scope
     gaps = prioritized_gaps(result)
     if areas:
         gaps = [c for c in gaps if set(c.compliance_dimensions) & areas]
@@ -137,6 +144,14 @@ def concise_scan(
         )
     if result.suppression_problems:
         out["suppression_problems"] = list(result.suppression_problems)
+    if result.pending_scaffolds:
+        out["pending_scaffolds"] = list(result.pending_scaffolds[:5])
+        out["pending_scaffolds_note"] = (
+            "Starter files from a fix run. They are not evidence until completed and "
+            "their antifragile-harness:scaffold line is deleted."
+        )
+    if result.analyzer_errors:
+        out["analyzer_errors"] = list(result.analyzer_errors)
     if areas:
         out["filtered_to_areas"] = sorted(areas)
     end = offset + len(top)
@@ -239,25 +254,55 @@ def dossier_receipt(dossier: Any, output_path: str) -> dict[str, Any]:
 
 def remediation_summary(fix_result: Any) -> dict[str, Any]:
     data = fix_result.model_dump() if hasattr(fix_result, "model_dump") else dict(fix_result)
+
+    def status(pid: str) -> str:
+        if pid in (data.get("applied") or []):
+            return "applied and verified"
+        if pid in (data.get("scaffolded") or []):
+            return "starter file written"
+        if pid in (data.get("skipped_regressions") or []) or pid in (data.get("unverified") or []):
+            return "rolled back"
+        if pid in (data.get("refused") or {}):
+            return "skipped: " + str((data.get("refused") or {})[pid])
+        if pid in (data.get("locked") or []):
+            return "needs Pro"
+        if pid in (data.get("not_written") or []):
+            return "not written (free plan limit)"
+        return "planned"
+
     proposals = [
         {
             "title": p.get("title"),
+            "kind": "real fix" if p.get("action") == "fix" else "starter file",
+            "status": status(str(p.get("id"))),
             "target_path": p.get("target_path"),
             "area": p.get("dimension"),
             "article": p.get("article"),
-            "why": p.get("rationale"),
+            "why": p.get("change_summary") or p.get("rationale"),
         }
         for p in data.get("proposals", [])
     ]
     out: dict[str, Any] = {
         "project": data.get("project_name"),
         "is_ai_system": data.get("is_ai_system"),
+        "plan": data.get("license") or "Free plan",
         "baseline_overall": data.get("baseline_overall"),
         "final_overall": data.get("final_overall"),
-        "applied": len(data.get("applied") or []),
-        "regressions_avoided": len(data.get("skipped_regressions") or []),
+        "real_fixes_applied": len(data.get("applied") or []),
+        "starter_files_written": len(data.get("scaffolded") or []),
+        "rolled_back": len(data.get("skipped_regressions") or []) + len(data.get("unverified") or []),
         "proposals": proposals,
     }
+    if data.get("pending_scaffolds"):
+        out["starter_files_to_complete"] = list(data["pending_scaffolds"])
+        out["note"] = (
+            "A starter file is not evidence and does not change a score until it is wired in "
+            "(or filled in) and its antifragile-harness:scaffold line is deleted."
+        )
+    if data.get("receipts_path"):
+        out["receipts_path"] = data["receipts_path"]
+    if data.get("upgrade_hint"):
+        out["upgrade_hint"] = data["upgrade_hint"]
     if data.get("scope_note"):
         out["scope_note"] = data["scope_note"]
     out["more"] = "Call remediation_loop with response_format='detailed' for each proposal's full file content."

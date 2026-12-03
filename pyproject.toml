@@ -40,6 +40,10 @@ dependencies = [
     # scanner, so its SDK is a core dependency. Pinned to a recent SDK
     # supporting Streamable HTTP + Origin validation (MCP spec 2025-11 / 2026).
     "mcp>=1.12",
+    # Verifies license keys offline (Ed25519). Already installed with the MCP
+    # SDK, which depends on it through pyjwt[crypto]; listed so that never
+    # becomes an accident.
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]

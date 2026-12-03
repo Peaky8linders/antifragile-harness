@@ -207,7 +207,14 @@ def save_settings(
     path = root / PROJECT_CONFIG_NAME
     # Keep everything else in the file, such as `[[suppress]]` entries: only the
     # `[scanner]` table (and top-level mode / auto_apply keys) are ours to rewrite.
-    preamble, tables = _other_content(path.read_text(encoding="utf-8")) if path.exists() else ("", "")
+    # Read it from the file in effect: when only the pre-rename file exists, its
+    # suppressions must move to the new file, or they would silently stop applying
+    # the moment the new file is created.
+    source = _project_config_path(root)
+    try:
+        preamble, tables = _other_content(source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        preamble, tables = "", ""
     body = (
         _SETTINGS_HEADER
         + (preamble + "\n" if preamble else "")

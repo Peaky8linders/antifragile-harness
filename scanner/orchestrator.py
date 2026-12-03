@@ -8,9 +8,7 @@ No network calls, no database writes, no telemetry. Purely local static analysis
 
 from __future__ import annotations
 
-import os
 from collections import Counter, defaultdict
-from collections.abc import Iterator
 from pathlib import Path
 
 import structlog
@@ -32,7 +30,8 @@ from scanner.models import (
     ScanResult,
     TaggedRecommendation,
 )
-from scanner.paths import is_excluded
+from scanner.paths import is_engine_output, is_excluded, is_unfinished_scaffold
+from scanner.paths import walk_project_files as _walk_project_files
 from scanner.suppressions import apply_to_results as apply_suppressions
 from scanner.suppressions import load_rules as load_suppression_rules
 
@@ -92,6 +91,8 @@ def _drop_prose_located_gaps(results: list[AnalyzerResult]) -> int:
         dropped += len(ar.findings) - len(kept)
         ar.findings = kept
     return dropped
+# The purpose-built AI detectors behind the scope gate (see detect_ai_system).
+_SCOPE_DETECTORS = frozenset({"ai_frameworks", "model_typology", "agent_inventory"})
 _MAX_AGENT_CONFIG_BYTES = 512 * 1024  # 512 KB cap for allowlisted .claude/ configs
 _MIN_PREFIX_MATCH = 40
 _SKIPPED_CLAUDE_PARTS = frozenset({"worktrees", "state", "memory"})
@@ -247,26 +248,6 @@ def _build_external_analyzer_result(
     )
 
 
-def _walk_project_files(root: Path) -> Iterator[Path]:
-    """Yield regular files under ``root``, never descending into excluded dirs.
-
-    ``Path.rglob("*")`` enumerated every file inside ``.venv/``, ``.git/`` and
-    caches before ``is_excluded`` threw them away — tens of thousands of stat
-    calls on a typical Python checkout. ``os.walk`` lets us prune those
-    directories in place. Symlinked directories are not followed (no escape
-    outside the scan root, no cycles); traversal order is sorted so scans stay
-    deterministic across platforms.
-    """
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        current = Path(dirpath)
-        rel_dir = current.relative_to(root)
-        dirnames[:] = sorted(d for d in dirnames if not is_excluded(rel_dir / d))
-        for name in sorted(filenames):
-            candidate = current / name
-            if candidate.is_file():
-                yield candidate
-
-
 def _component_details(finding: Finding) -> dict:
     """Details carried onto a DiscoveredComponent.
 
@@ -333,6 +314,7 @@ def scan_project(
     files: dict[str, str] = {}
     file_list: list[str] = []
     binary_files: dict[str, int] = {}
+    pending_scaffolds: list[str] = []
 
     for file_path in _walk_project_files(root_path):
         # Compare components *below* the root: matching the absolute path would
@@ -341,29 +323,35 @@ def scan_project(
         if is_excluded(rel_path_obj):
             continue
 
-        total_files += 1
         try:
-            total_size += file_path.stat().st_size
+            size = file_path.stat().st_size
         except OSError:
             continue
         rel_path = str(rel_path_obj).replace("\\", "/")
         ext = file_path.suffix.lower()
+        is_text = ext in _TEXT_EXTENSIONS or file_path.name.lower() in _SPECIAL_FILENAMES
+        content = _safe_read(file_path) if is_text else None
+
+        # The engine's own reports (baseline, dossier, SARIF) and unfinished
+        # starter files are not evidence about the project: skip them before
+        # any analyzer can read a gap title or a template back as a control.
+        if is_engine_output(file_path.name, content):
+            continue
+        if content is not None and is_unfinished_scaffold(rel_path, content):
+            pending_scaffolds.append(rel_path)
+            continue
+
+        total_files += 1
+        total_size += size
         file_list.append(rel_path)
 
         if ext in _LANGUAGE_EXTENSIONS:
             languages[_LANGUAGE_EXTENSIONS[ext]] += 1
 
-        if ext in _TEXT_EXTENSIONS or file_path.name.lower() in _SPECIAL_FILENAMES:
-            content = _safe_read(file_path)
-            if content is not None:
-                files[rel_path] = content
-            else:
-                binary_files[rel_path] = file_path.stat().st_size
+        if content is not None:
+            files[rel_path] = content
         else:
-            try:
-                binary_files[rel_path] = file_path.stat().st_size
-            except OSError:
-                pass
+            binary_files[rel_path] = size
 
     agent_config_files = _collect_agent_config_files(root_path)
 
@@ -376,6 +364,9 @@ def scan_project(
         extracted_role=role,
     )
     analyzer_results = run_all_analyzers(ctx)
+    analyzer_errors = sorted(
+        ar.analyzer_id for ar in analyzer_results if ar.metadata.get("status") == "error"
+    )
     dropped_prose_gaps = _drop_prose_located_gaps(analyzer_results)
     if dropped_prose_gaps:
         logger.debug("dropped_prose_located_gaps", count=dropped_prose_gaps)
@@ -493,6 +484,7 @@ def scan_project(
         # role-specific evidence. An out-of-scope codebase has no AI Act role.
         inferred_roles = []
     scope_note = ""
+    failed_scope_checks = sorted(set(analyzer_errors) & _SCOPE_DETECTORS)
     if is_ai_system:
         compliance_scores = compute_dimension_scores(all_findings)
         overall = (
@@ -508,6 +500,16 @@ def scan_project(
             "scoring is not applicable and has been skipped — this is not a "
             "measure of (non-)compliance. Add the AI/ML components, then re-scan."
         )
+        if failed_scope_checks:
+            # A detector that raised found nothing because it never finished.
+            # Saying "the Act does not apply" on that basis would be a guess.
+            scope_note = (
+                "Scope could not be determined: the check(s) "
+                f"{', '.join(failed_scope_checks)} failed on this codebase, so "
+                "'no AI system detected' is not a reliable conclusion. Scoring "
+                "was skipped. Re-run the scan, and report the failure with "
+                "/ai-act-feedback if it repeats."
+            )
 
     evidence_map: dict[str, list[str]] = defaultdict(list)
     for f in all_findings:
@@ -718,4 +720,6 @@ def scan_project(
         suppressed_findings=suppressed_findings,
         suppression_rules=suppression_rules,
         suppression_problems=suppression_problems,
+        pending_scaffolds=sorted(pending_scaffolds),
+        analyzer_errors=analyzer_errors,
     )

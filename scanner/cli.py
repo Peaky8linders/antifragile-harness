@@ -44,11 +44,20 @@ def _format_markdown(result, top_gaps: int = 10) -> str:
         return "\n".join([
             f"# EU AI Act Scan — {result.project_name}",
             "",
-            "**Not an AI system — out of EU AI Act scope.**",
+            (
+                "**Scope could not be determined.**"
+                if getattr(result, "analyzer_errors", None) and "could not be determined" in result.scope_note
+                else "**Not an AI system — out of EU AI Act scope.**"
+            ),
             "",
             result.scope_note or (
                 "No AI/ML framework, model, or agent signal was detected; "
                 "compliance scoring was skipped."
+            ),
+            *(
+                ["", f"> **Scan incomplete**: the check(s) {', '.join(result.analyzer_errors)} failed."]
+                if getattr(result, "analyzer_errors", None)
+                else []
             ),
             "",
             f"- **Scanner version**: {result.scanner_version}",
@@ -147,6 +156,23 @@ def _format_markdown(result, top_gaps: int = 10) -> str:
             lines.append(f"- … and {len(suppressed) - top_gaps} more")
         for p in problems:
             lines.append(f"- _Ignored entry:_ {p}")
+
+    pending = getattr(result, "pending_scaffolds", None) or []
+    if pending:
+        lines += ["", "## Starter files not finished (not counted as evidence)", ""]
+        for path in pending[:top_gaps]:
+            lines.append(f"- `{path}`")
+        lines.append(
+            "- _Wire each one into the product (or fill in every `<FILL IN: ...>` line), "
+            "then delete its `antifragile-harness:scaffold` line._"
+        )
+
+    failed = getattr(result, "analyzer_errors", None) or []
+    if failed:
+        lines += [
+            "",
+            f"> **Scan incomplete**: the check(s) {', '.join(failed)} failed, so findings may be missing.",
+        ]
 
     tagged = getattr(result, "agentic_recommendations", None) or []
     if tagged:
@@ -472,6 +498,27 @@ def main(argv: list[str] | None = None) -> int:
         help="Generate an interactive context graph visual with node-by-node gaps and recommended fixes (default: context-graph.html).",
     )
     parser.add_argument(
+        "--license",
+        action="store_true",
+        help="Show the license in effect on this machine (plan, licensee, expiry). Checked offline.",
+    )
+    parser.add_argument(
+        "--activate",
+        metavar="KEY",
+        help="Verify a license key offline and save it to your user config file (never the project).",
+    )
+    parser.add_argument(
+        "--gate",
+        nargs="?",
+        const="ship-now",
+        choices=("ship-now", "new-gaps"),
+        metavar="RULE",
+        help=(
+            "CI gate (Team license): exit 1 when the scan has fix-before-shipping items "
+            "(ship-now, the default) or gaps that are not in the baseline (new-gaps, with --diff-baseline)."
+        ),
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
@@ -487,6 +534,32 @@ def main(argv: list[str] | None = None) -> int:
             print(report.model_dump_json(indent=2))
         else:
             print(_format_benchmark(report))
+        return 0
+
+    # License — no codebase scan, no network.
+    if args.activate:
+        from scanner.licensing import LicenseError, save_key
+
+        try:
+            saved_to, activated = save_key(args.activate)
+        except LicenseError as exc:
+            print(f"error: license key not accepted: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"saved_to": str(saved_to), "license": activated.summary()}, indent=2))
+        return 0
+
+    if args.license:
+        from scanner.licensing import FEATURES, current_license
+
+        in_effect = current_license()
+        print(json.dumps(
+            {
+                "summary": in_effect.summary(),
+                **in_effect.model_dump(),
+                "unlocked": sorted(name for name in FEATURES if in_effect.allows(name)),
+            },
+            indent=2,
+        ))
         return 0
 
     # Settings persistence — no codebase scan.
@@ -546,32 +619,23 @@ def main(argv: list[str] | None = None) -> int:
 
     # Remediation pipeline execution
     if args.fix:
+        from scanner.fix_loop import _render_markdown as _render_fix_markdown
         from scanner.fix_loop import run_fix_loop
 
         fix_profile: Literal["regulatory", "startup"] = (
             "startup" if args.startup else "regulatory"
         )
-        fix_res = run_fix_loop(path, apply=args.apply, profile=fix_profile)
+        try:
+            fix_res = run_fix_loop(path, apply=args.apply, profile=fix_profile)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(fix_res.model_dump_json(indent=2))
         else:
-            lines = [
-                f"# EU AI Act Remediation — {fix_res.project_name}",
-                "",
-                f"- **Profile**: {fix_profile}",
-                f"- **Iterations**: {fix_res.iterations}",
-                f"- **Baseline overall**: {fix_res.baseline_overall:.1f}%",
-                f"- **Final overall**: {fix_res.final_overall:.1f}% (+{fix_res.overall_delta:.1f}%)",
-                f"- **Fixes applied**: {len(fix_res.applied)}",
-                f"- **Regressions avoided**: {len(fix_res.skipped_regressions)}",
-                "",
-                "## Proposals",
-                "",
-            ]
-            for p in fix_res.proposals:
-                lines.append(f"- **[{p.fix_kind.upper()}] {p.title}** (`{p.target_path}` for {p.dimension} / {p.article})")
-                lines.append(f"  {p.rationale}")
-            print("\n".join(lines))
+            # The fix loop's own renderer: it never prints a percentage for a
+            # project that is not an AI system, and says what each proposal did.
+            print(_render_fix_markdown(fix_res, applied_mode=args.apply))
         return 0
 
     if args.deep:
@@ -646,6 +710,39 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    # CI gate (Team): the exit code says whether this state may ship.
+    exit_code = 0
+    if args.gate:
+        from scanner.licensing import current_license, upgrade_hint
+
+        in_effect = current_license()
+        if not in_effect.allows("ci_gate"):
+            print(f"error: {upgrade_hint('ci_gate', in_effect)}", file=sys.stderr)
+            return 2
+        if args.gate == "new-gaps":
+            if baseline_diff is None:
+                print("error: --gate new-gaps needs --diff-baseline", file=sys.stderr)
+                return 2
+            offending = [str(gap.get("title") or gap.get("id")) for gap in baseline_diff["new_gaps"]]
+            label = "gap(s) that are not in the baseline"
+        else:
+            from scanner.founder_triage import build_founder_triage as _triage_for_gate
+
+            offending = [item.title for item in _triage_for_gate(result).ship_now]
+            label = "fix-before-shipping item(s)"
+        if result.analyzer_errors:
+            print(
+                f"gate failed: the scan is incomplete (check(s) {', '.join(result.analyzer_errors)} failed)",
+                file=sys.stderr,
+            )
+            exit_code = 1
+        elif offending:
+            shown = "; ".join(offending[:5]) + (f"; +{len(offending) - 5} more" if len(offending) > 5 else "")
+            print(f"gate failed: {len(offending)} {label}: {shown}", file=sys.stderr)
+            exit_code = 1
+        else:
+            print(f"gate passed: no {label}", file=sys.stderr)
+
     # Artefact writers (dossier, graph, sarif, baseline) are additive: passing
     # several writes all of them. They suppress the default JSON dump only when
     # no other stdout output mode was requested.
@@ -709,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
         wrote_artefact = True
 
     if wrote_artefact and not has_stdout_mode:
-        return 0
+        return exit_code
 
     if args.founder:
         from scanner.founder_triage import build_founder_triage, format_founder_brief
@@ -729,7 +826,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 brief += "\n\n" + format_baseline_diff(baseline_diff)
             print(brief)
-        return 0
+        return exit_code
 
     if baseline_diff is not None:
         from scanner.baseline import format_baseline_diff
@@ -738,12 +835,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(baseline_diff, indent=2, default=str))
         else:
             print(format_baseline_diff(baseline_diff))
-        return 0
+        return exit_code
 
     if args.article:
         payload = _filter_by_article(result, args.article)
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
-        return 0
+        return exit_code
 
     if args.markdown:
         md = _format_markdown(result)
@@ -752,7 +849,7 @@ def main(argv: list[str] | None = None) -> int:
             cross_proj = project_scan_to_frameworks(result)
             md += "\n\n" + cross_proj.format_markdown()
         print(md)
-        return 0
+        return exit_code
 
     if args.cross_framework and result.is_ai_system:
         from scanner.cross_framework import project_scan_to_frameworks
@@ -760,10 +857,10 @@ def main(argv: list[str] | None = None) -> int:
         out = result.model_dump()
         out["cross_framework_projection"] = cross_proj.model_dump()
         print(json.dumps(out, indent=2, default=str))
-        return 0
+        return exit_code
 
     print(result.model_dump_json(indent=2))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

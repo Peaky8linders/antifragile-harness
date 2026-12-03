@@ -15,6 +15,7 @@ from scanner.analyzers._base import (
     Finding,
     any_file_contains,
     has_file,
+    is_test_path,
     parse_python_functions,
     search_files,
 )
@@ -60,7 +61,7 @@ def analyze_test_suite(ctx: AnalyzerContext) -> AnalyzerResult:
         if p.lower().endswith(_test_code_exts)
         and not _fixture_seg_re.search(p.replace("\\", "/"))
     ]
-    source_files = [p for p in ctx.file_list if p.endswith(".py") and "test" not in p.lower()]
+    source_files = [p for p in ctx.file_list if p.endswith(".py") and not is_test_path(p)]
     if source_files:
         ratio = len(test_files) / len(source_files) if source_files else 0
         if ratio >= 0.3:
@@ -116,7 +117,7 @@ def analyze_test_suite(ctx: AnalyzerContext) -> AnalyzerResult:
     ]
     for pat, desc in ml_test_patterns:
         matches = search_files(ctx, pat, include_non_product=True)
-        test_matches = [(p, s) for p, s in matches if "test" in p.lower()]
+        test_matches = [(p, s) for p, s in matches if is_test_path(p)]
         if test_matches:
             findings.append(Finding(
                 id=f"ts-ml-{desc[:15].replace(' ', '-').lower()}", category="test_suite",
@@ -134,7 +135,7 @@ def analyze_test_suite(ctx: AnalyzerContext) -> AnalyzerResult:
         r"TestClient|httpx\.Client|requests\.(get|post)|app\.test_client",
         include_non_product=True,
     )
-    integ_in_tests = [(p, s) for p, s in integ_matches if "test" in p.lower()]
+    integ_in_tests = [(p, s) for p, s in integ_matches if is_test_path(p)]
     if integ_in_tests:
         findings.append(Finding(
             id="ts-integration", category="test_suite",
@@ -184,7 +185,7 @@ def analyze_test_suite(ctx: AnalyzerContext) -> AnalyzerResult:
         r"@pytest\.mark\.benchmark|benchmark|perf_counter|timeit|locust|k6",
         include_non_product=True,
     )
-    bench_in_tests = [(p, s) for p, s in bench_matches if "test" in p.lower() or "bench" in p.lower()]
+    bench_in_tests = [(p, s) for p, s in bench_matches if is_test_path(p) or "bench" in p.lower()]
     if bench_in_tests:
         findings.append(Finding(
             id="ts-benchmark", category="test_suite",

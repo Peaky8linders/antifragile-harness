@@ -35,6 +35,32 @@
     ".github/ISSUE_TEMPLATE/**": [
       "tests/test_issue_forms.py"
     ],
+    "scanner/licensing.py": [
+      "tests/test_licensing.py",
+      "tests/test_fix_loop.py"
+    ],
+    "scripts/license_tool.py": [
+      "tests/test_licensing.py"
+    ],
+    "scanner/fix_loop.py": [
+      "tests/test_fix_loop.py",
+      "tests/test_scan_integrity.py",
+      "tests/test_offline_artifacts.py",
+      "tests/test_visual_graph.py"
+    ],
+    "scanner/receipts.py": [
+      "tests/test_fix_loop.py",
+      "tests/test_dossier.py"
+    ],
+    "scanner/paths.py": [
+      "tests/test_scan_paths.py",
+      "tests/test_scan_integrity.py",
+      "tests/test_fix_loop.py"
+    ],
+    "tests/conftest.py": [
+      "tests/test_licensing.py",
+      "tests/test_fix_loop.py"
+    ],
     "scanner/suppressions.py": [
       "tests/test_suppressions.py",
       "tests/test_founder_triage.py"
