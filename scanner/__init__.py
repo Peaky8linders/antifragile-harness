@@ -11,7 +11,7 @@ Quick start:
     print(result.overall_compliance_pct)
 """
 
-__version__ = "0.18.0"
+__version__ = "0.18.1"
 
 from scanner.cross_framework import (
     CrossFrameworkScanProjection,
