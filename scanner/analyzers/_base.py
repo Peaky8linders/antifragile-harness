@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import ast
 import re
+import re._parser as _regex_parser  # type: ignore[import-not-found]
 import warnings
+from bisect import bisect_right
+from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import structlog
 from pydantic import BaseModel, Field, PrivateAttr
@@ -103,6 +107,17 @@ class AnalyzerContext(BaseModel):
     # (path, mask_strings) so docstring blanking and string/comment stripping
     # run at most once per file per scan instead of once per pattern call.
     _code_search_cache: dict = PrivateAttr(default_factory=dict)
+    # Per-scan caches behind the search and AST helpers (see _lines,
+    # _code_text, product_files and parse_python_*). Each is keyed so that a
+    # context whose ``files`` were replaced never serves a stale entry.
+    _lines_cache: dict = PrivateAttr(default_factory=dict)
+    _code_text_cache: dict = PrivateAttr(default_factory=dict)
+    _corpus_cache: dict = PrivateAttr(default_factory=dict)
+    # Free-form per-scan cache for analyzers that derive their own view of a
+    # file (tokens, call sites). Namespaced by analyzer: ``ctx._scratch["art50"]``.
+    _scratch: dict = PrivateAttr(default_factory=dict)
+    _product_files_cache: tuple | None = PrivateAttr(default=None)
+    _parse_cache: dict = PrivateAttr(default_factory=dict)
 
 
 # ─── Test-fixture exclusion (use/mention discipline) ────────────────────
@@ -130,7 +145,372 @@ def is_non_product_path(path: str) -> bool:
 
 def product_files(ctx: AnalyzerContext) -> list[tuple[str, str]]:
     """``ctx.files`` items with test fixtures / test files removed."""
-    return [(p, c) for p, c in ctx.files.items() if not is_non_product_path(p)]
+    cached = ctx._product_files_cache
+    if cached is None or cached[0] != len(ctx.files):
+        items = [(p, c) for p, c in ctx.files.items() if not is_non_product_path(p)]
+        cached = ctx._product_files_cache = (len(ctx.files), items)
+    return list(cached[1])
+
+
+# ─── Fast, exact per-line search ────────────────────────────────────────
+#
+# Every detector pattern is matched one line at a time. Done literally, that
+# is a regex call per line per pattern, and Python's regex engine spends about
+# 50 ns per character on a case-insensitive pattern: one analyzer made 11
+# million calls on a 37 MB repository and a full scan took fifteen minutes.
+#
+# The helpers below return exactly what that loop returns, and skip most of it.
+#
+# 1. **Required literals.** ``torch\.load\s*\(`` cannot match a line that does
+#    not contain ``torch.load``, and ``model.*fit|route.*human`` cannot match a
+#    line that holds neither both of ``model`` and ``fit`` nor both of ``route``
+#    and ``human``. Those requirements are read from the pattern's parse tree
+#    (:func:`required_literals`). Plain substring search over the lower-cased
+#    bytes of every file (:class:`_Corpus`), hundreds of times faster than the
+#    regex engine, then names the few lines that can match, and the regex runs
+#    on those lines only.
+# 2. **First hit.** A pattern with no usable literal is searched once over the
+#    whole text, and the per-line loop starts at the line of the first hit.
+#
+# Both are exact. (1) only ever uses text a match *must* contain, compared
+# case-insensitively, so it can skip a line but never a matching one. (2) holds
+# because a match inside one line is also a match at the same place in the
+# whole text when ``^`` and ``$`` keep meaning line edges (``re.MULTILINE``),
+# so the first matching line cannot come before the first hit. That argument
+# fails only for constructs that can look past the end of the line and say no
+# (negative lookarounds, ``\A``/``\Z``) or that refuse to backtrack (atomic
+# groups, possessive quantifiers); patterns using them keep the plain loop.
+_PREFILTER_UNSAFE = ("(?!", "(?<!", "\\A", "\\Z", "(?>", "*+", "++", "?+", "}+")
+_MIN_LITERAL_LENGTH = 2
+_MAX_ALTERNATIVES = 64
+_REPEAT_OPS = frozenset({"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"})
+# Zero-width nodes: they consume nothing, so a literal run continues across them.
+_ZERO_WIDTH_OPS = frozenset({"AT", "ASSERT", "ASSERT_NOT"})
+
+# A pattern's literal requirement: a line can match only if it contains every
+# literal of at least one alternative. Empty means nothing is known and
+# nothing may be skipped.
+Clauses = tuple[tuple[str, ...], ...]
+_Requirement = list[frozenset[str]]
+
+
+def _fold(text: str) -> str:
+    """Lower-case ``text`` the way a case-insensitive regex compares ASCII letters.
+
+    Three characters need help. ``re.IGNORECASE`` lets ``i`` match dotless
+    ``ı`` and ``s`` match long ``ſ``, which ``str.lower`` leaves alone; and it
+    lets ``i`` match dotted capital ``İ``, which ``str.lower`` turns into ``i``
+    plus a combining dot, splitting a word such as ``İNPUT`` in two. A test
+    checks every Unicode character against the regex engine.
+    """
+    if text.isascii():
+        return text.lower()
+    if "\u0130" in text:
+        text = text.replace("\u0130", "i")
+    folded = text.lower()
+    if "\u0131" in folded:
+        folded = folded.replace("\u0131", "i")
+    if "\u017f" in folded:
+        folded = folded.replace("\u017f", "s")
+    return folded
+
+
+fold_text = _fold
+
+
+def _strength(requirement: _Requirement) -> tuple[int, int]:
+    """Higher is more selective: the weakest alternative's longest literal, then fewer alternatives."""
+    return (
+        min(max((len(lit) for lit in alternative), default=0) for alternative in requirement),
+        -len(requirement),
+    )
+
+
+def _both(left: _Requirement, right: _Requirement) -> _Requirement:
+    """Requirement of two parts that must both appear in a match."""
+    if frozenset() in left:
+        return right
+    if frozenset() in right:
+        return left
+    if len(left) * len(right) > _MAX_ALTERNATIVES:
+        return max(left, right, key=_strength)
+    return list(dict.fromkeys(a | b for a in left for b in right))
+
+
+def _literal_requirement(sequence: Any) -> _Requirement:
+    """What a parsed regex sequence forces every match to contain.
+
+    Each returned set is one alternative; a match contains every literal of at
+    least one. ``[frozenset()]`` means "no requirement".
+    """
+    requirement: _Requirement = [frozenset()]
+    run: list[str] = []
+
+    def flush() -> None:
+        nonlocal requirement
+        if run:
+            literal = "".join(run).lower()
+            run.clear()
+            if len(literal) >= _MIN_LITERAL_LENGTH and literal.isascii() and "\n" not in literal:
+                requirement = _both(requirement, [frozenset({literal})])
+
+    for op, arg in sequence:
+        name = str(op)
+        if name == "LITERAL":
+            run.append(chr(arg))
+            continue
+        if name in _ZERO_WIDTH_OPS:
+            continue
+        flush()
+        if name == "SUBPATTERN":
+            requirement = _both(requirement, _literal_requirement(arg[3]))
+        elif name == "ATOMIC_GROUP":
+            requirement = _both(requirement, _literal_requirement(arg))
+        elif name == "BRANCH":
+            alternatives: _Requirement = []
+            for alternative in arg[1]:
+                alternatives.extend(_literal_requirement(alternative))
+            alternatives = list(dict.fromkeys(alternatives))
+            if frozenset() not in alternatives and len(alternatives) <= _MAX_ALTERNATIVES:
+                requirement = _both(requirement, alternatives)
+        elif name in _REPEAT_OPS and arg[0] >= 1:
+            requirement = _both(requirement, _literal_requirement(arg[2]))
+        # Character classes, wildcards, optional parts and back-references
+        # promise no particular text.
+    flush()
+    return requirement
+
+
+@lru_cache(maxsize=4096)
+def required_literals(pattern: str, flags: int = 0) -> Clauses:
+    """Lower-cased literal text a line must contain to match ``pattern``.
+
+    A tuple of alternatives; a line can match only if it contains every literal
+    of at least one of them (compared case-insensitively). Empty when the
+    pattern promises nothing usable, in which case nothing may be skipped.
+    """
+    try:
+        requirement = _literal_requirement(_regex_parser.parse(pattern, flags))
+    except Exception:  # noqa: BLE001 - the parser is a CPython internal; never let it break a scan
+        return ()
+    if frozenset() in requirement:
+        return ()
+    return tuple(sorted(
+        tuple(sorted(alternative, key=lambda lit: (-len(lit), lit))) for alternative in requirement
+    ))
+
+
+def may_contain_match(clauses: Clauses, folded_text: str) -> bool:
+    """False only when ``folded_text`` (see :func:`fold_text`) cannot hold a match."""
+    return not clauses or any(
+        all(lit in folded_text for lit in alternative) for alternative in clauses
+    )
+
+
+class _SearchPlan:
+    """A compiled detector pattern with its two exact shortcuts."""
+
+    __slots__ = ("compiled", "prefilter", "literals")
+
+    def __init__(self, pattern: str, flags: int) -> None:
+        self.compiled: re.Pattern[str] = re.compile(pattern, flags)
+        self.prefilter: re.Pattern[str] | None = (
+            None
+            if any(token in pattern for token in _PREFILTER_UNSAFE)
+            else re.compile(pattern, flags | re.MULTILINE)
+        )
+        self.literals: tuple[tuple[bytes, ...], ...] = tuple(
+            tuple(lit.encode("ascii") for lit in alternative)
+            for alternative in required_literals(pattern, flags)
+        )
+
+
+_PLANS: dict[tuple[str, int], _SearchPlan | None] = {}
+
+
+def _search_plan(pattern: str, flags: int) -> _SearchPlan | None:
+    """The cached plan for a pattern, or ``None`` when the pattern does not compile."""
+    key = (pattern, int(flags))
+    if key not in _PLANS:
+        try:
+            _PLANS[key] = _SearchPlan(pattern, flags)
+        except re.error:
+            _PLANS[key] = None
+    return _PLANS[key]
+
+
+class _Corpus:
+    """Many files' folded text as one byte string: "which lines can hold this literal?".
+
+    Literals are ASCII, and an ASCII byte never occurs inside a multi-byte
+    UTF-8 character, so searching the encoded bytes finds exactly what
+    searching the text would. Bytes are compact and their search is the
+    fastest CPython has.
+    """
+
+    __slots__ = ("paths", "index", "starts", "ends", "data", "_files", "_candidates")
+
+    def __init__(self, parts: list[tuple[str, str]]) -> None:
+        self.paths = [path for path, _ in parts]
+        self.index = {path: i for i, path in enumerate(self.paths)}
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+        blobs: list[bytes] = []
+        offset = 0
+        for _, text in parts:
+            blob = _fold(text).encode("utf-8", "replace")
+            blobs.append(blob)
+            self.starts.append(offset)
+            offset += len(blob)
+            self.ends.append(offset)
+            offset += 1
+        # Literals never contain a newline, so none can straddle two files.
+        self.data = b"\n".join(blobs)
+        self._files: dict[bytes, frozenset[int]] = {}
+        self._candidates: dict[tuple[tuple[bytes, ...], ...], frozenset[str]] = {}
+
+    def _files_with(self, literal: bytes) -> frozenset[int]:
+        hit = self._files.get(literal)
+        if hit is None:
+            found: set[int] = set()
+            data, starts = self.data, self.starts
+            position = data.find(literal)
+            while position != -1:
+                index = bisect_right(starts, position) - 1
+                found.add(index)
+                if index + 1 >= len(starts):
+                    break
+                position = data.find(literal, starts[index + 1])
+            hit = self._files[literal] = frozenset(found)
+        return hit
+
+    def candidates(self, literals: tuple[tuple[bytes, ...], ...]) -> frozenset[str] | None:
+        """Files that can hold a match; ``None`` means "every file"."""
+        if not literals:
+            return None
+        cached = self._candidates.get(literals)
+        if cached is None:
+            data, starts, ends = self.data, self.starts, self.ends
+            found: set[int] = set()
+            for alternative in literals:
+                files = self._files_with(alternative[0])
+                for literal in alternative[1:]:
+                    if not files:
+                        break
+                    files = frozenset(
+                        i for i in files if data.find(literal, starts[i], ends[i]) != -1
+                    )
+                found.update(files)
+            cached = self._candidates[literals] = frozenset(self.paths[i] for i in found)
+        return cached
+
+    def candidate_lines(self, path: str, literals: tuple[tuple[bytes, ...], ...]) -> list[int]:
+        """Ascending indexes of the file's lines that hold every literal of some alternative."""
+        index = self.index[path]
+        data, start, end = self.data, self.starts[index], self.ends[index]
+        positions: list[int] = []
+        for alternative in literals:
+            first, rest = alternative[0], alternative[1:]
+            position = data.find(first, start, end)
+            while position != -1:
+                line_end = data.find(b"\n", position, end)
+                if line_end == -1:
+                    line_end = end
+                if rest:
+                    before = data.rfind(b"\n", start, position)
+                    line_start = start if before == -1 else before + 1
+                    if all(data.find(lit, line_start, line_end) != -1 for lit in rest):
+                        positions.append(position)
+                else:
+                    positions.append(position)
+                if line_end >= end:
+                    break
+                position = data.find(first, line_end + 1, end)
+        if not positions:
+            return []
+        positions.sort()
+        lines: list[int] = []
+        line, previous = 0, start
+        for position in positions:
+            line += data.count(b"\n", previous, position)
+            previous = position
+            if not lines or lines[-1] != line:
+                lines.append(line)
+        return lines
+
+
+def _corpus(ctx: AnalyzerContext, kind: str) -> _Corpus:
+    """Per-scan corpus: ``raw`` file contents, or ``code``/``code-unmasked`` searchable lines."""
+    cached = ctx._corpus_cache.get(kind)
+    if cached is None or cached[0] != len(ctx.files):
+        if kind == "raw":
+            parts = list(ctx.files.items())
+        else:
+            mask = kind == "code"
+            parts = [
+                (path, _code_text(ctx, path, content, mask)[1])
+                for path, content in ctx.files.items()
+                if _suffix(path) in _CODE_EXTENSIONS
+            ]
+        cached = ctx._corpus_cache[kind] = (len(ctx.files), _Corpus(parts))
+    return cached[1]  # type: ignore[no-any-return]
+
+
+def candidate_files(ctx: AnalyzerContext, pattern: str, flags: int = re.IGNORECASE) -> frozenset[str] | None:
+    """Files whose content can match ``pattern`` on some line; ``None`` means "any file".
+
+    For analyzers that run their own per-line loops: skip a file that is not in
+    the returned set and the result is unchanged.
+    """
+    plan = _search_plan(pattern, flags)
+    if plan is None:
+        return frozenset()
+    return _corpus(ctx, "raw").candidates(plan.literals)
+
+
+def _first_candidate_line(prefilter: re.Pattern[str] | None, text: str) -> int | None:
+    """Index of the first line that can match, or ``None`` when no line can."""
+    if prefilter is None:
+        return 0
+    hit = prefilter.search(text)
+    if hit is None:
+        return None
+    return text.count("\n", 0, hit.start())
+
+
+def _matching_lines(
+    plan: _SearchPlan, corpus: _Corpus, path: str, lines: list[str], text: str
+) -> Iterator[int]:
+    """Indexes of the lines of ``path`` that match, in order: what a loop over every line finds.
+
+    ``lines`` are the strings to match and ``text`` is the same lines joined by
+    newlines, as given to ``corpus``.
+    """
+    search = plan.compiled.search
+    if plan.literals:
+        for index in corpus.candidate_lines(path, plan.literals):
+            if search(lines[index]):
+                yield index
+        return
+    start = _first_candidate_line(plan.prefilter, text)
+    if start is None:
+        return
+    for index in range(start, len(lines)):
+        if search(lines[index]):
+            yield index
+
+
+def _lines(ctx: AnalyzerContext, path: str, content: str) -> list[str]:
+    """``content.split("\\n")``, split once per file per scan."""
+    cached = ctx._lines_cache.get(path)
+    if cached is None or cached[0] is not content:
+        cached = ctx._lines_cache[path] = (content, content.split("\n"))
+    return cached[1]  # type: ignore[no-any-return]
+
+
+@lru_cache(maxsize=65536)
+def _suffix(path: str) -> str:
+    return Path(path).suffix.lower()
 
 
 # ─── Helpers for analyzers ──────────────────────────────────────────────
@@ -147,18 +527,21 @@ def search_files(
     Test fixtures / test files are excluded by default. Analyzers whose subject
     IS the test surface (e.g. ``test_suite``) pass ``include_non_product=True``.
     """
-    try:
-        compiled = re.compile(pattern, flags)
-    except re.error:
+    plan = _search_plan(pattern, flags)
+    if plan is None:
         logger.warning("search_files_bad_pattern", pattern=pattern[:50])
         return []
+    corpus = _corpus(ctx, "raw")
+    candidates = corpus.candidates(plan.literals)
     results = []
     items = ctx.files.items() if include_non_product else product_files(ctx)
     for path, content in items:
-        for line in content.split("\n"):
-            if compiled.search(line):
-                results.append((path, line.strip()[:200]))
-                break  # one match per file is enough
+        if candidates is not None and path not in candidates:
+            continue
+        lines = _lines(ctx, path, content)
+        for idx in _matching_lines(plan, corpus, path, lines, content):
+            results.append((path, lines[idx].strip()[:200]))
+            break  # one match per file is enough
     return results
 
 
@@ -174,28 +557,29 @@ def search_files_with_lines(
     ``line_number`` is 1-indexed and ``matched_text`` is the stripped source line
     (with soft-wrap continuation for short lines) truncated to 200 chars.
     """
-    try:
-        compiled = re.compile(pattern, flags)
-    except re.error:
+    plan = _search_plan(pattern, flags)
+    if plan is None:
         logger.warning("search_files_with_lines_bad_pattern", pattern=pattern[:50])
         return []
+    corpus = _corpus(ctx, "raw")
+    candidates = corpus.candidates(plan.literals)
     results: list[tuple[str, int, str, str]] = []
     items = ctx.files.items() if include_non_product else product_files(ctx)
     for path, content in items:
+        if candidates is not None and path not in candidates:
+            continue
         per_file = 0
-        file_lines = content.split("\n")
-        for idx, line in enumerate(file_lines):
-            line_no = idx + 1
-            if compiled.search(line):
-                ctx_line = line.strip()
-                if len(ctx_line) < 150 and idx + 1 < len(file_lines):
-                    nxt = file_lines[idx + 1].strip()
-                    if nxt and len(ctx_line) + 1 + len(nxt) <= 200:
-                        ctx_line = ctx_line + " " + nxt
-                results.append((path, line_no, ctx_line[:200], pattern))
-                per_file += 1
-                if per_file >= max_matches_per_file:
-                    break
+        file_lines = _lines(ctx, path, content)
+        for idx in _matching_lines(plan, corpus, path, file_lines, content):
+            ctx_line = file_lines[idx].strip()
+            if len(ctx_line) < 150 and idx + 1 < len(file_lines):
+                nxt = file_lines[idx + 1].strip()
+                if nxt and len(ctx_line) + 1 + len(nxt) <= 200:
+                    ctx_line = ctx_line + " " + nxt
+            results.append((path, idx + 1, ctx_line[:200], pattern))
+            per_file += 1
+            if per_file >= max_matches_per_file:
+                break
     return results
 
 
@@ -253,7 +637,7 @@ def _preprocessed_code_lines(
     if cached is not None:
         return cached
 
-    suffix = Path(path).suffix.lower()
+    suffix = _suffix(path)
     base_key = (path, None)
     base_lines: list[tuple[int, str, str]] | None = cache.get(base_key)
     if base_lines is None:
@@ -290,6 +674,22 @@ def _preprocessed_code_lines(
     return out
 
 
+def _code_text(
+    ctx: AnalyzerContext,
+    path: str,
+    content: str,
+    mask_strings: bool,
+) -> tuple[list[tuple[int, str, str]], str, list[str]]:
+    """A code file's searchable lines, the same lines joined, and the bare line strings."""
+    key = (path, mask_strings)
+    cached = ctx._code_text_cache.get(key)
+    if cached is None:
+        lines = _preprocessed_code_lines(ctx, path, content, mask_strings)
+        probes = [probe for _, _, probe in lines]
+        cached = ctx._code_text_cache[key] = (lines, "\n".join(probes), probes)
+    return cached  # type: ignore[no-any-return]
+
+
 def search_code_files(
     ctx: AnalyzerContext,
     pattern: str,
@@ -316,9 +716,8 @@ def search_code_files(
       ``*_PATTERNS``/``*_SIGNALS``/``*_REGEX`` assignment inside an analyzer
       is the detector describing itself, not target code exhibiting the pattern.
     """
-    try:
-        compiled = re.compile(pattern, flags)
-    except re.error:
+    plan = _search_plan(pattern, flags)
+    if plan is None:
         logger.warning("search_code_files_bad_pattern", pattern=pattern[:50])
         return []
     # Patterns that themselves look inside string content (they contain a
@@ -326,18 +725,19 @@ def search_code_files(
     # All other patterns match against the literal-masked line so detector-table
     # strings never count as code evidence.
     effective_mask = mask_strings and '"' not in pattern and "'" not in pattern
+    corpus = _corpus(ctx, "code" if effective_mask else "code-unmasked")
+    candidates = corpus.candidates(plan.literals)
     results = []
     items = ctx.files.items() if include_non_product else product_files(ctx)
     for path, content in items:
-        suffix = Path(path).suffix.lower()
-        if suffix not in _CODE_EXTENSIONS:
+        if candidates is not None and path not in candidates:
             continue
-        for _line_no, raw_line, searchable_line in _preprocessed_code_lines(
-            ctx, path, content, effective_mask
-        ):
-            if compiled.search(searchable_line):
-                results.append((path, raw_line.strip()[:200]))
-                break
+        if _suffix(path) not in _CODE_EXTENSIONS:
+            continue
+        lines, joined, probes = _code_text(ctx, path, content, effective_mask)
+        for idx in _matching_lines(plan, corpus, path, probes, joined):
+            results.append((path, lines[idx][1].strip()[:200]))
+            break
     return results
 
 
@@ -491,9 +891,31 @@ def _cached_ast(ctx: AnalyzerContext, path: str, content: str) -> ast.Module | N
     return cache[path]
 
 
-def parse_python_imports(ctx: AnalyzerContext) -> list[PythonImport]:
-    """Extract all imports from Python files using AST."""
+def _has_docstring(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> bool:
+    return bool(
+        node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    )
+
+
+def _python_index(
+    ctx: AnalyzerContext,
+) -> tuple[list[PythonImport], list[PythonFunction], list[PythonClass]]:
+    """Imports, functions and classes of every Python file, from one walk per file.
+
+    Each list used to come from its own walk of every tree, and every analyzer
+    that asked repeated it: a quarter of one analyzer's time on a large
+    repository. The lists are built once per scan and callers get copies.
+    """
+    cached = ctx._parse_cache.get("index")
+    if cached is not None and cached[0] == len(ctx.files):
+        return cached[1]  # type: ignore[no-any-return]
+
     imports: list[PythonImport] = []
+    functions: list[PythonFunction] = []
+    classes: list[PythonClass] = []
     for path, content in ctx.files.items():
         if not path.endswith(".py"):
             continue
@@ -519,20 +941,7 @@ def parse_python_imports(ctx: AnalyzerContext) -> list[PythonImport]:
                         file_path=path,
                         line=node.lineno,
                     ))
-    return imports
-
-
-def parse_python_functions(ctx: AnalyzerContext) -> list[PythonFunction]:
-    """Extract all function/method definitions from Python files using AST."""
-    functions: list[PythonFunction] = []
-    for path, content in ctx.files.items():
-        if not path.endswith(".py"):
-            continue
-        tree = _cached_ast(ctx, path, content)
-        if tree is None:
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 decorators = []
                 for dec in node.decorator_list:
                     if isinstance(dec, ast.Name):
@@ -544,38 +953,17 @@ def parse_python_functions(ctx: AnalyzerContext) -> list[PythonFunction]:
                             decorators.append(dec.func.id)
                         elif isinstance(dec.func, ast.Attribute):
                             decorators.append(dec.func.attr)
-
-                has_docstring = (
-                    isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and isinstance(node.body[0].value.value, str)
-                    if node.body else False
-                )
-
                 functions.append(PythonFunction(
                     name=node.name,
                     file_path=path,
                     line=node.lineno,
                     decorators=decorators,
-                    has_docstring=has_docstring,
+                    has_docstring=_has_docstring(node),
                     arg_count=len(node.args.args),
                     is_test=node.name.startswith("test_") or node.name.startswith("test"),
                     is_async=isinstance(node, ast.AsyncFunctionDef),
                 ))
-    return functions
-
-
-def parse_python_classes(ctx: AnalyzerContext) -> list[PythonClass]:
-    """Extract all class definitions from Python files using AST."""
-    classes: list[PythonClass] = []
-    for path, content in ctx.files.items():
-        if not path.endswith(".py"):
-            continue
-        tree = _cached_ast(ctx, path, content)
-        if tree is None:
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
+            elif isinstance(node, ast.ClassDef):
                 bases = []
                 for base in node.bases:
                     if isinstance(base, ast.Name):
@@ -583,21 +971,32 @@ def parse_python_classes(ctx: AnalyzerContext) -> list[PythonClass]:
                     elif isinstance(base, ast.Attribute):
                         bases.append(f"{ast.dump(base)}")
                 methods = sum(1 for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
-                has_docstring = (
-                    isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and isinstance(node.body[0].value.value, str)
-                    if node.body else False
-                )
                 classes.append(PythonClass(
                     name=node.name,
                     file_path=path,
                     line=node.lineno,
                     bases=bases,
                     method_count=methods,
-                    has_docstring=has_docstring,
+                    has_docstring=_has_docstring(node),
                 ))
-    return classes
+    index = (imports, functions, classes)
+    ctx._parse_cache["index"] = (len(ctx.files), index)
+    return index
+
+
+def parse_python_imports(ctx: AnalyzerContext) -> list[PythonImport]:
+    """Extract all imports from Python files using AST."""
+    return list(_python_index(ctx)[0])
+
+
+def parse_python_functions(ctx: AnalyzerContext) -> list[PythonFunction]:
+    """Extract all function/method definitions from Python files using AST."""
+    return list(_python_index(ctx)[1])
+
+
+def parse_python_classes(ctx: AnalyzerContext) -> list[PythonClass]:
+    """Extract all class definitions from Python files using AST."""
+    return list(_python_index(ctx)[2])
 
 
 def get_docstring_coverage(ctx: AnalyzerContext) -> tuple[int, int]:

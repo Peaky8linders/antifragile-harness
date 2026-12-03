@@ -39,6 +39,9 @@ from __future__ import annotations
 
 import ast
 import re
+from bisect import bisect_left
+from collections.abc import Callable
+from typing import TypeVar
 
 import structlog
 from pydantic import BaseModel, Field
@@ -46,8 +49,12 @@ from pydantic import BaseModel, Field
 from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
+    Clauses,
     Finding,
     _cached_ast,
+    fold_text,
+    may_contain_match,
+    required_literals,
 )
 from scanner.data.role_obligations import ROLE_DEPLOYER, ROLE_PROVIDER
 
@@ -209,15 +216,76 @@ def _is_simulation(path: str, content: str = "") -> bool:
     )
 
 
-def _compile_surface(patterns: list[str]) -> list[re.Pattern[str]]:
+_T = TypeVar("_T")
+
+
+def _with_literals(rx: re.Pattern[str]) -> tuple[re.Pattern[str], Clauses]:
+    """A compiled pattern with the literal text any match of it must contain."""
+    return rx, required_literals(rx.pattern, rx.flags)
+
+
+def _compile_surface(patterns: list[str]) -> list[tuple[re.Pattern[str], Clauses]]:
     """Compile a surface bank, skipping any unusable pattern."""
-    compiled: list[re.Pattern[str]] = []
+    compiled: list[tuple[re.Pattern[str], Clauses]] = []
     for pattern in patterns:
         try:
-            compiled.append(re.compile(pattern, re.IGNORECASE))
+            compiled.append(_with_literals(re.compile(pattern, re.IGNORECASE)))
         except re.error:
             logger.debug("art50_bad_surface_pattern", pattern=pattern)
     return compiled
+
+
+def _folded(items: list[tuple[int, str]]) -> str:
+    """Every token of a file, lower-cased, for the cheap "can this match?" test."""
+    return fold_text("\n".join(text for _lineno, text in items))
+
+
+def _per_scan(ctx: AnalyzerContext, kind: str, path: str, content: str, build: Callable[[], _T]) -> _T:
+    """Build a file's derived view once per scan.
+
+    Nine sub-scans each re-parsed and re-tokenised every file: three minutes on
+    a 2,600-file repository, nearly all of it repeated work.
+    """
+    cache = ctx._scratch.setdefault("art50", {})
+    hit = cache.get((kind, path))
+    if hit is None or hit[0] is not content:
+        hit = cache[(kind, path)] = (content, build())
+    value: _T = hit[1]
+    return value
+
+
+def _ts_tokens_cached(
+    ctx: AnalyzerContext, path: str, content: str
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    return _per_scan(ctx, "ts", path, content, lambda: _ts_tokens(content))
+
+
+def _surface(ctx: AnalyzerContext, path: str, content: str) -> tuple[list[tuple[int, str]], str]:
+    """A file's SURFACE regions and their folded text, computed once per scan."""
+    def build() -> tuple[list[tuple[int, str]], str]:
+        regions = _surface_regions(ctx, path, content)
+        return regions, _folded(regions)
+
+    return _per_scan(ctx, "surface", path, content, build)
+
+
+def _control_tokens(
+    ctx: AnalyzerContext, path: str, content: str
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]], str, str] | None:
+    """A file's CONTROL call sites and live copy, or ``None`` when it cannot evidence a control."""
+    def build() -> tuple[list[tuple[int, str]], list[tuple[int, str]], str, str] | None:
+        if not _is_product_code(path) or _is_simulation(path, content):
+            return None
+        if path.lower().endswith(".py"):
+            tree = _cached_ast(ctx, path, content)
+            if tree is None:
+                return None
+            calls, copy = _py_callsites(tree), _py_copy(tree)
+        else:
+            calls, copy = _ts_tokens_cached(ctx, path, content)
+        return calls, copy, _folded(calls), _folded(copy)
+
+    return _per_scan(ctx, "control", path, content, build)
 
 
 def _surface_regions(
@@ -241,25 +309,27 @@ def _surface_regions(
         # disclosure copy is checked separately by the control scan.
         return _py_callsites(tree, include_declarations=False)
     if low.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")):
-        calls, copy = _ts_tokens(content)
+        calls, copy = _ts_tokens_cached(ctx, path, content)
         return calls + copy
     return []
 
 
 def _scan_generation(ctx: AnalyzerContext) -> tuple[bool, str, str, list[str]]:
     """SURFACE scan for synthetic-content generation — modality-aware."""
-    compiled: list[tuple[re.Pattern[str], str]] = []
+    compiled: list[tuple[re.Pattern[str], Clauses, str]] = []
     for pattern, modality in _GENERATION_PATTERNS:
-        for rx in _compile_surface([pattern]):
-            compiled.append((rx, modality))
+        for rx, literals in _compile_surface([pattern]):
+            compiled.append((rx, literals, modality))
 
     present, hit_file, hit_snippet = False, "", ""
     modalities: list[str] = []
     for path, content in ctx.files.items():
-        regions = _surface_regions(ctx, path, content)
+        regions, folded = _surface(ctx, path, content)
         if not regions:
             continue
-        for rx, modality in compiled:
+        for rx, literals, modality in compiled:
+            if not may_contain_match(literals, folded):
+                continue
             for _lineno, text in regions:
                 if rx.search(text):
                     if not present:
@@ -275,10 +345,12 @@ def _scan_first(ctx: AnalyzerContext, patterns: list[str]) -> tuple[bool, str, s
     """SURFACE scan. Return (matched?, file_path, matched_snippet) for the first hit."""
     compiled = _compile_surface(patterns)
     for path, content in ctx.files.items():
-        regions = _surface_regions(ctx, path, content)
+        regions, folded = _surface(ctx, path, content)
         if not regions:
             continue
-        for rx in compiled:
+        for rx, literals in compiled:
+            if not may_contain_match(literals, folded):
+                continue
             for _lineno, text in regions:
                 if rx.search(text):
                     return True, path, text.strip()[:200]
@@ -336,32 +408,30 @@ def _py_callsites(
     phantom surfaces. CONTROLS keep ``include_declarations=True`` while still
     excluding explicitly disabled assignments via :func:`_is_disabled_ast_value`.
     """
-    out: list[tuple[int, str]] = []
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Import):
-            out += [(n.lineno, a.name) for a in n.names]
-        elif isinstance(n, ast.ImportFrom):
-            out.append((n.lineno, n.module or ""))
-            out += [(n.lineno, a.name) for a in n.names]
-        elif isinstance(n, ast.Call):
-            out.append((n.lineno, _dotted(n.func)))
-        elif isinstance(n, ast.Attribute):
-            out.append((n.lineno, n.attr))
-        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            out.append((n.lineno, n.name))
-            out += [(n.lineno, _dotted(d)) for d in n.decorator_list]
-        elif include_declarations and isinstance(n, ast.Assign):
-            if not _is_disabled_ast_value(n.value):
-                out += [(n.lineno, _dotted(t)) for t in n.targets]
-        elif include_declarations and isinstance(n, ast.AnnAssign):
-            if not _is_disabled_ast_value(n.value):
-                out.append((n.lineno, _dotted(n.target)))
-    return [(ln, s) for ln, s in out if s]
+    return [
+        (ln, s) for ln, s, declaration in _py_tokens(tree)[0]
+        if s and (include_declarations or not declaration)
+    ]
 
 
 def _py_copy(tree: ast.Module) -> list[tuple[int, str]]:
     """(lineno, text) for live, short, single-line string literals only."""
-    out: list[tuple[int, str]] = []
+    return list(_py_tokens(tree)[1])
+
+
+def _py_tokens(tree: ast.Module) -> tuple[list[tuple[int, str, bool]], list[tuple[int, str]]]:
+    """One walk of a module: ``(lineno, identifier, is_declaration)`` call sites and live copy.
+
+    The call sites and the copy used to be collected by three separate walks
+    of every tree; the walk is the expensive part. The result is kept on the
+    tree, which lives exactly as long as the scan's AST cache.
+    """
+    cached = getattr(tree, "_art50_tokens", None)
+    if cached is not None:
+        return cached  # type: ignore[no-any-return]
+
+    calls: list[tuple[int, str, bool]] = []
+    copy: list[tuple[int, str]] = []
 
     def take(v: ast.AST | None) -> None:
         if (
@@ -370,9 +440,30 @@ def _py_copy(tree: ast.Module) -> list[tuple[int, str]]:
             and "\n" not in v.value
             and len(v.value) <= _MAX_LITERAL_LEN
         ):
-            out.append((v.lineno, v.value))
+            copy.append((v.lineno, v.value))
 
     for n in ast.walk(tree):
+        # Executable constructs (the same branch order the two scans always used).
+        if isinstance(n, ast.Import):
+            calls += [(n.lineno, a.name, False) for a in n.names]
+        elif isinstance(n, ast.ImportFrom):
+            calls.append((n.lineno, n.module or "", False))
+            calls += [(n.lineno, a.name, False) for a in n.names]
+        elif isinstance(n, ast.Call):
+            calls.append((n.lineno, _dotted(n.func), False))
+        elif isinstance(n, ast.Attribute):
+            calls.append((n.lineno, n.attr, False))
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            calls.append((n.lineno, n.name, False))
+            calls += [(n.lineno, _dotted(d), False) for d in n.decorator_list]
+        elif isinstance(n, ast.Assign):
+            if not _is_disabled_ast_value(n.value):
+                calls += [(n.lineno, _dotted(t), True) for t in n.targets]
+        elif isinstance(n, ast.AnnAssign):
+            if not _is_disabled_ast_value(n.value):
+                calls.append((n.lineno, _dotted(n.target), True))
+
+        # Live string literals.
         if isinstance(n, (ast.Assign, ast.AnnAssign, ast.Return)):
             take(n.value)
         elif isinstance(n, ast.Call):
@@ -380,9 +471,13 @@ def _py_copy(tree: ast.Module) -> list[tuple[int, str]]:
                 take(a)
             for kw in n.keywords:
                 take(kw.value)
-    return out
+
+    result = (calls, copy)
+    tree._art50_tokens = result  # type: ignore[attr-defined]
+    return result
 
 
+_NEWLINE_RE = re.compile("\n")
 _TS_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _TS_CALLSITE_RE = re.compile(
     r"\b([A-Za-z_$][\w$.]*)\s*\(|from\s+['\"]([^'\"]+)['\"]|require\(\s*['\"]([^'\"]+)['\"]"
@@ -394,6 +489,10 @@ _TS_COPY_RE = re.compile(r"['\"`]([^'\"`\n]{1,200})['\"`]|>([^<>{}\n]{4,200})<")
 def _ts_tokens(content: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """Lexical TS/JS tokeniser stripping comments first. Returns (callsites, copy)."""
     stripped = _TS_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), content)
+    # Offsets of every newline: the line of a match is one bisect away, where
+    # counting newlines from the top of the file for each token was quadratic
+    # (30 of this analyzer's 47 seconds on one repository).
+    newlines = [m.start() for m in _NEWLINE_RE.finditer(stripped)]
     calls: list[tuple[int, str]] = []
     copy: list[tuple[int, str]] = []
     for m in _TS_CALLSITE_RE.finditer(stripped):
@@ -407,11 +506,11 @@ def _ts_tokens(content: str) -> tuple[list[tuple[int, str]], list[tuple[int, str
                 continue
         tok = next((g for g in m.groups() if g), "")
         if tok:
-            calls.append((stripped.count("\n", 0, m.start()) + 1, tok))
+            calls.append((bisect_left(newlines, m.start()) + 1, tok))
     for m in _TS_COPY_RE.finditer(stripped):
         tok = m.group(1) or m.group(2) or ""
         if tok.strip():
-            copy.append((stripped.count("\n", 0, m.start()) + 1, tok.strip()))
+            copy.append((bisect_left(newlines, m.start()) + 1, tok.strip()))
     return calls, copy
 
 
@@ -421,29 +520,33 @@ def _scan_control(
     copy_patterns: list[tuple[str, str]],
 ) -> tuple[bool, str, str]:
     """CONTROL scan — hard-gated: product code -> not simulation -> executable/live -> not deferred."""
-    compiled_calls = [re.compile(p, re.IGNORECASE) for p in callsite_patterns]
-    compiled_copy = [(re.compile(p, re.IGNORECASE), mode) for p, mode in copy_patterns]
+    compiled_calls = [_with_literals(re.compile(p, re.IGNORECASE)) for p in callsite_patterns]
+    compiled_copy = [
+        (*_with_literals(re.compile(p, re.IGNORECASE)), mode) for p, mode in copy_patterns
+    ]
 
     for path, content in ctx.files.items():
-        if not _is_product_code(path):
+        tokens = _control_tokens(ctx, path, content)
+        if tokens is None:
             continue
-        if _is_simulation(path, content):
-            continue
-        if path.lower().endswith(".py"):
-            tree = _cached_ast(ctx, path, content)
-            if tree is None:
-                continue
-            calls, copy = _py_callsites(tree), _py_copy(tree)
-        else:
-            calls, copy = _ts_tokens(content)
+        calls, copy, folded_calls, folded_copy = tokens
 
-        for _ln, tok in calls:
-            if any(rx.search(tok) for rx in compiled_calls):
-                return True, path, tok[:200]
+        # A pattern whose required text is nowhere in the file's tokens cannot
+        # match any of them; dropping it here changes no result.
+        live_calls = [rx for rx, literals in compiled_calls if may_contain_match(literals, folded_calls)]
+        if live_calls:
+            for _ln, tok in calls:
+                if any(rx.search(tok) for rx in live_calls):
+                    return True, path, tok[:200]
+        live_copy = [
+            (rx, mode) for rx, literals, mode in compiled_copy if may_contain_match(literals, folded_copy)
+        ]
+        if not live_copy:
+            continue
         for _ln, lit in copy:
             if _DEFERRAL_RE.search(lit):
                 continue
-            for rx, mode in compiled_copy:
+            for rx, mode in live_copy:
                 hit = rx.fullmatch(lit) if mode == "label" else rx.search(lit)
                 if hit:
                     return True, path, lit[:200]
