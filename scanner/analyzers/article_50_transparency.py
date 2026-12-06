@@ -260,13 +260,15 @@ def _ts_tokens_cached(
     return _per_scan(ctx, "ts", path, content, lambda: _ts_tokens(content))
 
 
-def _surface(ctx: AnalyzerContext, path: str, content: str) -> tuple[list[tuple[int, str]], str]:
+def _surface(
+    ctx: AnalyzerContext, path: str, content: str, executable_only: bool = False
+) -> tuple[list[tuple[int, str]], str]:
     """A file's SURFACE regions and their folded text, computed once per scan."""
     def build() -> tuple[list[tuple[int, str]], str]:
-        regions = _surface_regions(ctx, path, content)
+        regions = _surface_regions(ctx, path, content, executable_only=executable_only)
         return regions, _folded(regions)
 
-    return _per_scan(ctx, "surface", path, content, build)
+    return _per_scan(ctx, "surface-exec" if executable_only else "surface", path, content, build)
 
 
 def _control_tokens(
@@ -289,9 +291,17 @@ def _control_tokens(
 
 
 def _surface_regions(
-    ctx: AnalyzerContext, path: str, content: str
+    ctx: AnalyzerContext, path: str, content: str, *, executable_only: bool = False
 ) -> list[tuple[int, str]]:
-    """The regions of ``path`` a SURFACE scan may read. Empty = not scannable."""
+    """The regions of ``path`` a SURFACE scan may read. Empty = not scannable.
+
+    ``executable_only`` leaves out the visible copy of TS/JS files. Emotion
+    recognition, deep fakes and AI-written news are things products write
+    *about*: a compliance dashboard whose pages explain Art. 50(3) is not an
+    emotion-recognition system. Those surfaces need a call, an import or a
+    dependency. A chat or generation surface in a front end is often only
+    visible as copy and a route string, so those scans keep reading it.
+    """
     low = path.lower().replace("\\", "/")
     if _is_simulation(path, content):
         return []
@@ -310,7 +320,7 @@ def _surface_regions(
         return _py_callsites(tree, include_declarations=False)
     if low.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")):
         calls, copy = _ts_tokens_cached(ctx, path, content)
-        return calls + copy
+        return calls if executable_only else calls + copy
     return []
 
 
@@ -341,11 +351,13 @@ def _scan_generation(ctx: AnalyzerContext) -> tuple[bool, str, str, list[str]]:
     return present, hit_file, hit_snippet, modalities
 
 
-def _scan_first(ctx: AnalyzerContext, patterns: list[str]) -> tuple[bool, str, str]:
+def _scan_first(
+    ctx: AnalyzerContext, patterns: list[str], *, executable_only: bool = False
+) -> tuple[bool, str, str]:
     """SURFACE scan. Return (matched?, file_path, matched_snippet) for the first hit."""
     compiled = _compile_surface(patterns)
     for path, content in ctx.files.items():
-        regions, folded = _surface(ctx, path, content)
+        regions, folded = _surface(ctx, path, content, executable_only)
         if not regions:
             continue
         for rx, literals in compiled:
@@ -452,7 +464,13 @@ def _py_tokens(tree: ast.Module) -> tuple[list[tuple[int, str, bool]], list[tupl
         elif isinstance(n, ast.Call):
             calls.append((n.lineno, _dotted(n.func), False))
         elif isinstance(n, ast.Attribute):
-            calls.append((n.lineno, n.attr, False))
+            # Reading an attribute names something; it does not do it. A
+            # compliance tool whose code reads `Trigger.EMOTION_RECOGNITION` and
+            # `context.biometric_categorisation` was reported as an emotion-
+            # recognition system. A *called* attribute is already recorded by its
+            # Call, with the full dotted name, so nothing executable is lost:
+            # controls may cite a bare attribute, surfaces may not.
+            calls.append((n.lineno, n.attr, True))
         elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             calls.append((n.lineno, n.name, False))
             calls += [(n.lineno, _dotted(d), False) for d in n.decorator_list]
@@ -557,9 +575,9 @@ def detect_art50_signals(ctx: AnalyzerContext) -> Art50Signals:
     """Detect the Art. 50 surfaces and hard-gated controls over ``ctx.files``."""
     has_chat, chat_file, chat_line = _scan_first(ctx, _CHAT_PATTERNS)
     has_gen, gen_file, gen_line, gen_modalities = _scan_generation(ctx)
-    has_deepfake, df_file, df_line = _scan_first(ctx, _DEEPFAKE_PATTERNS)
-    has_emotion, emo_file, emo_line = _scan_first(ctx, _EMOTION_BIOMETRIC_PATTERNS)
-    has_ai_text, txt_file, txt_line = _scan_first(ctx, _AI_TEXT_PUBLIC_PATTERNS)
+    has_deepfake, df_file, df_line = _scan_first(ctx, _DEEPFAKE_PATTERNS, executable_only=True)
+    has_emotion, emo_file, emo_line = _scan_first(ctx, _EMOTION_BIOMETRIC_PATTERNS, executable_only=True)
+    has_ai_text, txt_file, txt_line = _scan_first(ctx, _AI_TEXT_PUBLIC_PATTERNS, executable_only=True)
 
     has_marking, mark_file, mark_line = _scan_control(ctx, _MARKING_CALLSITE, [])
     has_disclosure, disc_file, disc_line = _scan_control(ctx, [], _DISCLOSURE_COPY)

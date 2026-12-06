@@ -21,7 +21,7 @@ Pure deterministic, 100% offline, zero outbound calls, zero remote URLs.
 from __future__ import annotations
 
 import re
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field
 
@@ -400,6 +400,7 @@ def _classify_component_bucket(comp: DiscoveredComponent) -> Literal["ship_now",
         or "security review" in haystack
         or "workflow" in haystack
         or "missing review" in haystack
+        or "security scan instructions" in haystack
     ) and not any(tok in haystack for tok in ("bypasspermissions", "bash(*)", "unsafe hook", "secret")):
         return "enterprise_deals"
 
@@ -460,7 +461,357 @@ def _external_tool_fix(comp: DiscoveredComponent) -> str:
     return _clean_text(match.group(1))[:200] if match else ""
 
 
+class _Advice(NamedTuple):
+    """What is wrong and how to fix it, for one kind of gap."""
+
+    problem: str
+    fix: str
+    effort: str
+    pr_title: str
+    why: str = ""  # empty: use the bucket's own reason (the Art. 50 or 2027 deadline text)
+
+
+# Advice by gap, matched on the gap's title: every key must appear in the
+# lower-cased title, and the first matching row wins, so specific rows go
+# before general ones.
+#
+# The brief used to choose advice by area alone. On a real repository that
+# told a founder to fix an SSRF by "moving credentials to environment
+# variables", a missing NetworkPolicy by "adding RBAC checks" and an
+# emotion-recognition notice by showing a chatbot banner. Every gap an
+# analyzer can raise has a row here; a test fails when one does not.
+_SPECIFIC_ADVICE: tuple[tuple[tuple[str, ...], _Advice], ...] = (
+    # ── Art. 50 transparency: one duty per paragraph ──
+    (("50(1)",), _Advice(
+        "people who talk to it are not told they are talking to an AI.",
+        "Show a clear notice where the conversation starts ('You are chatting with an AI assistant') and return it in the API response your client renders.",
+        "30 min", "feat(transparency): tell users they are talking to an AI (Art. 50(1))",
+    )),
+    (("50(2)",), _Advice(
+        "generated images, audio, video or text carry no machine-readable mark.",
+        "Mark generated output as AI-generated in a machine-readable way: C2PA content credentials or a watermark for media, a metadata field for text.",
+        "1-2 hours", "feat(transparency): mark AI-generated content (Art. 50(2))",
+    )),
+    (("50(3)",), _Advice(
+        "people exposed to emotion recognition or biometric categorisation are not told it is in use.",
+        "Tell people, before the system analyses them, that it recognises emotions or sorts them into biometric categories. If this code only classifies other AI systems and analyses no people, mark the finding not applicable with `/ai-act-feedback`.",
+        "30 min", "feat(transparency): notify people of emotion recognition (Art. 50(3))",
+    )),
+    (("deep-fake",), _Advice(
+        "generated or manipulated media is published without a visible label.",
+        "Label generated or manipulated image, audio and video as artificially generated, visibly, where people see it.",
+        "30-60 min", "feat(transparency): label deep-fake content (Art. 50(4))",
+    )),
+    (("public-interest text",), _Advice(
+        "AI-generated text on matters of public interest is published without saying so.",
+        "Say that the text is AI-generated where it is published, unless a person reviews it and takes editorial responsibility.",
+        "30 min", "feat(transparency): disclose AI-generated public-interest text (Art. 50(4))",
+    )),
+    # ── MCP ──
+    (("mcp tool", "ssrf"), _Advice(
+        "an MCP tool fetches a URL built from its input without checking where it points.",
+        "Check the URL before fetching: allow only `https` and an allowlist of hosts, and reject private, loopback and link-local addresses, also after redirects.",
+        "30-60 min", "fix(security): validate URLs before MCP tools fetch them",
+        "A prompt-injected agent can make the tool call internal services or cloud metadata endpoints and hand back what it finds.",
+    )),
+    (("mcp tool description",), _Advice(
+        "an MCP tool description contains instructions or hidden characters that the model will read.",
+        "Remove the instruction-like text and invisible characters from the tool description, and review descriptions whenever a server is added or updated.",
+        "30 min", "fix(security): clean MCP tool descriptions",
+        "Tool descriptions go into the model's context, so a poisoned one can redirect the agent without the user seeing it.",
+    )),
+    (("mcp server exposes tools",), _Advice(
+        "an MCP server reachable from the network exposes tools without authentication.",
+        "Require OAuth on the server (publish its protected-resource metadata), or bind it to localhost.",
+        "1-2 hours", "fix(security): require authentication on the MCP server",
+        "Anyone who can reach the server can call its tools.",
+    )),
+    (("mcp server pulled without a version pin",), _Advice(
+        "an MCP server is fetched at run time without an exact version.",
+        "Pin each MCP server to an exact version (`package@1.2.3`) or an integrity hash in `.mcp.json`.",
+        "15 min", "chore(supply-chain): pin MCP server versions",
+        "An unpinned server can change under you, and buyers ask for pinned supply chains (SOC 2 CC8.1).",
+    )),
+    (("hardcoded secret in mcp",), _Advice(
+        "a secret is written into an MCP server's `env` block.",
+        "Rotate the secret, then reference an environment variable in the `env` block instead of the value.",
+        "15 min", "fix(security): move MCP server secrets to the environment",
+        "Config files are committed and shared, and leaked keys are found within minutes.",
+    )),
+    (("mcp server auto-approval",), _Advice(
+        "Claude Code approves every project MCP server automatically.",
+        "Turn off `enableAllProjectMcpServers` and list the servers you trust in `enabledMcpjsonServers`.",
+        "15 min", "chore(security): stop auto-approving MCP servers",
+        "A repository can add an MCP server that then runs in your next session with no prompt.",
+    )),
+    # ── Claude Code settings and review workflow ──
+    (("claude code hook",), _Advice(
+        "a Claude Code hook runs a shell command that can be abused.",
+        "Replace the hook command with a script checked into the repository; do not pipe downloads to a shell or `eval` tool input.",
+        "30 min", "chore(security): make Claude Code hooks safe",
+        "Hooks run automatically, with your permissions, on every matching tool call.",
+    )),
+    (("security scan instructions file missing",), _Advice(
+        "the security review workflow points to an instructions file that does not exist.",
+        "Create the instructions file at the path the workflow names (start from `templates/security-scan-instructions.md`), or correct the path.",
+        "15 min", "ci(security): add the missing security review instructions",
+        "The review then runs without your project's rules, so it checks less than the workflow claims.",
+    )),
+    (("missing pull_request trigger",), _Advice(
+        "the security review workflow does not run on pull requests.",
+        "Add `pull_request` to the workflow's `on:` triggers so every change is reviewed before it merges.",
+        "15 min", "ci(security): run the security review on pull requests",
+    )),
+    # ── Agents ──
+    (("inter-step validation",), _Advice(
+        "one agent step passes its output to the next without checking it.",
+        "Validate each step's output (a schema, allowed values or a guardrail check) before the next step uses it.",
+        "1-2 hours", "fix(agent): validate outputs between agent steps",
+        "An error or an injected instruction in one step is carried through the whole chain.",
+    )),
+    (("silent error swallowing",), _Advice(
+        "agent code catches exceptions and carries on without recording them.",
+        "Catch only the errors you expect; log the rest, then stop or escalate instead of `pass` or `continue`.",
+        "30 min", "fix(agent): stop swallowing errors in agent chains",
+        "Failures in a chain go unnoticed and later steps act on missing or stale results.",
+    )),
+    (("inter-agent monitoring",), _Advice(
+        "several agents run together with no trace of what each one did.",
+        "Trace every agent call (LangSmith, Langfuse, OpenTelemetry or structured logs) with the agent's name and a shared run ID.",
+        "1-2 hours", "feat(agent): trace multi-agent runs",
+        "Without a trace you cannot tell which agent caused a bad action.",
+    )),
+    (("model routing without fitness",), _Advice(
+        "requests are routed between models with no check that the chosen model suits the task.",
+        "Record which tasks each model is approved for and check that when routing, also on fallback.",
+        "1-2 hours", "fix(agent): check model fitness when routing",
+        "A cheaper or fallback model may be used where it is not good enough.",
+    )),
+    (("open-ended code execution",), _Advice(
+        "model output is executed as code or shell commands.",
+        "Run model-written code only in a sandbox with no network and no secrets, or replace free-form execution with a fixed set of tools.",
+        "Half day", "fix(security): sandbox model-driven code execution",
+        "A prompt injection becomes remote code execution.",
+    )),
+    (("no inventory artefact",), _Advice(
+        "the code runs agents, but no file lists them.",
+        "Add `agent-inventory.md` at the repository root: each agent, its tools, the data it can reach and who owns it.",
+        "1-2 hours", "docs(agents): add an agent inventory",
+    )),
+    # ── Privilege and credentials ──
+    (("actor distinction",), _Advice(
+        "audit logs do not say whether a person or the AI took an action.",
+        "Add an actor field (`user` or `ai_agent`, with the agent's name) to every audit log entry.",
+        "30-60 min", "feat(logging): record whether a user or the AI acted",
+        "Auditors and enterprise buyers ask who did what, and Art. 12 expects traceable records.",
+    )),
+    (("prompt-level restriction",), _Advice(
+        "an instruction in the prompt is the only thing stopping the model from taking an action.",
+        "Enforce the rule in code: check permissions and allowed arguments before the tool runs, whatever the model asked for.",
+        "1-2 hours", "fix(security): enforce tool restrictions in code",
+        "Injected text can override a prompt, so security reviews do not accept prompts as controls.",
+    )),
+    (("oauth scope",), _Advice(
+        "an OAuth scope is requested that no code uses.",
+        "Remove the scope from the request, or add the call that needs it.",
+        "15 min", "fix(security): drop unused OAuth scopes",
+        "Unused scopes widen what a stolen token can do.",
+    )),
+    (("long-lived credential",), _Advice(
+        "a long-lived credential is used in code the model can drive.",
+        "Use short-lived, narrowly scoped tokens in code the model drives, and keep the long-lived key out of that module.",
+        "1-2 hours", "fix(security): use short-lived credentials near the model",
+        "If the model is tricked into misusing it, a long-lived key stays useful to an attacker.",
+    )),
+    # ── Secrets and unsafe loading ──
+    ((".env", ".gitignore"), _Advice(
+        "`.env` is not ignored by git.",
+        "Add `.env` to `.gitignore`. If it was ever committed, rotate the keys in it.",
+        "15 min", "chore(security): keep .env out of git",
+        "One `git add .` publishes your keys.",
+    )),
+    (("unsafe deserialization",), _Advice(
+        "data is deserialized with a format that can run code.",
+        "Use a data-only format (JSON, `yaml.safe_load`, `safetensors`) and never unpickle data you did not create.",
+        "30-60 min", "fix(security): replace unsafe deserialization",
+        "A crafted payload runs code in your service.",
+    )),
+    (("unsafe model loading",), _Advice(
+        "model files are loaded with pickle, which runs code from the file.",
+        "Load weights with `safetensors` or `torch.load(..., weights_only=True)`, and only from sources you control.",
+        "30-60 min", "fix(security): load model files safely",
+        "A tampered model file executes code when it is loaded (Art. 15 cybersecurity).",
+    )),
+    # ── Model output and tests ──
+    (("no output validation",), _Advice(
+        "model output is used without being checked.",
+        "Validate model output before use: structured outputs or a schema, plus a content check where users see it.",
+        "1-2 hours", "feat(ai-safety): validate model output",
+        "Enterprise reviews ask how you stop malformed or harmful model output from reaching users or downstream code.",
+    )),
+    (("adversarial test step",), _Advice(
+        "CI does not run adversarial tests.",
+        "Run your prompt-injection and abuse-case tests as a CI step, so a regression blocks the merge.",
+        "30-60 min", "ci(ai-safety): run adversarial tests in CI",
+    )),
+    # ── Dependencies, models and prompts ──
+    (("unpinned ai dependencies",), _Advice(
+        "AI framework packages have no version constraint.",
+        "Pin the AI packages in `requirements.txt` or `pyproject.toml` (`package==1.2.3`), or commit a lockfile.",
+        "15 min", "chore(supply-chain): pin AI framework versions",
+    )),
+    (("deprecated api",), _Advice(
+        "code calls an API that its framework has deprecated.",
+        "Move to the current API named in the framework's migration guide before the old one is removed.",
+        "1-2 hours", "refactor: replace deprecated AI framework API",
+    )),
+    (("floating alias",), _Advice(
+        "the model is referenced by an alias that moves to new versions.",
+        "Use a dated model snapshot (for example `gpt-4o-2024-08-06`) and change it deliberately.",
+        "15 min", "chore(model): pin the model to a dated snapshot",
+        "Behaviour can change without a deploy, and buyers ask which model version served a request.",
+    )),
+    (("system prompt is an inline",), _Advice(
+        "the system prompt lives as a string in code, with no version of its own.",
+        "Move the prompt to its own versioned file and log its version or hash with each call.",
+        "30-60 min", "refactor(prompts): version the system prompt",
+        "Without a version you cannot say which prompt produced a given output.",
+    )),
+    (("tools defined inline",), _Advice(
+        "tool definitions are written inline, with no versioned manifest.",
+        "Keep tool definitions in one versioned file and log its version with each call.",
+        "30-60 min", "refactor(agent): version tool definitions",
+        "Without a version you cannot say which tools the agent had when it acted.",
+    )),
+    (("without baseline comparison",), _Advice(
+        "agent behaviour is recorded but never compared with a baseline.",
+        "Save a baseline of normal behaviour (tools used, steps, refusal rate) and alert when a run departs from it.",
+        "Half day", "feat(monitoring): compare agent behaviour with a baseline",
+        "Drift goes unnoticed until a customer reports it.",
+    )),
+    (("bare print()",), _Advice(
+        "source files write to the console with `print()` instead of a logger.",
+        "Replace `print()` with a logger, so messages carry a level and a timestamp and reach your log store.",
+        "30-60 min", "refactor(logging): replace print() with a logger",
+    )),
+    # ── Cloud, Kubernetes, Docker and CI ──
+    (("cloudtrail not",), _Advice(
+        "AI resources are deployed with no CloudTrail trail.",
+        "Declare a CloudTrail trail that covers the account and delivers to a protected bucket.",
+        "30-60 min", "feat(infra): enable CloudTrail",
+        "Without it there is no record of who changed or called the AI infrastructure (Art. 12, SOC 2 CC7.2).",
+    )),
+    (("no kms",), _Advice(
+        "AI resources use no customer-managed encryption key.",
+        "Create a KMS key and use it for the buckets, volumes and endpoints that hold model data.",
+        "30-60 min", "feat(infra): encrypt AI resources with a KMS key",
+        "Enterprise buyers ask who controls the keys that protect their data.",
+    )),
+    (("risk-tier tag missing",), _Advice(
+        "AI resources carry no `ai-act-risk-tier` tag.",
+        "Tag each AI resource with `ai-act-risk-tier` (minimal, limited or high).",
+        "15 min", "chore(infra): tag AI resources with their risk tier",
+        "An inventory of AI systems by risk tier is the first thing an auditor asks for.",
+    )),
+    (("region is not eu",), _Advice(
+        "the AI workload is deployed outside the EU.",
+        "Deploy to an EU region, or document the transfer safeguards (standard contractual clauses or an adequacy decision) for the region you use.",
+        "Half day", "docs(infra): move to an EU region or document the transfer",
+        "EU customers ask where data is processed, and transfers need GDPR Chapter V safeguards.",
+    )),
+    (("runasnonroot",), _Advice(
+        "a container may run as root.",
+        "Set `securityContext.runAsNonRoot: true` and a non-zero `runAsUser` on the workload.",
+        "15 min", "fix(k8s): run containers as non-root",
+        "A compromised container that runs as root is much easier to break out of.",
+    )),
+    (("liveness/readiness",), _Advice(
+        "a workload has no liveness or readiness probe.",
+        "Add a `livenessProbe` and a `readinessProbe` to the container.",
+        "30 min", "fix(k8s): add liveness and readiness probes",
+        "Kubernetes cannot restart a hung model server or hold traffic back while it loads.",
+    )),
+    (("no networkpolicy",), _Advice(
+        "no NetworkPolicy limits traffic between pods.",
+        "Add a default-deny NetworkPolicy for the namespace, then allow only the connections each workload needs.",
+        "1-2 hours", "feat(k8s): add NetworkPolicies",
+        "Any compromised pod can reach every other pod, including the model server.",
+    )),
+    (("no explicit permissions",), _Advice(
+        "a GitHub Actions workflow does not declare `permissions:`.",
+        "Add a top-level `permissions:` block with the least the workflow needs (often `contents: read`).",
+        "15 min", "ci(security): set least-privilege workflow permissions",
+        "The job token then gets the repository's default access, which is often write.",
+    )),
+    (("missing user directive",), _Advice(
+        "the image runs as root because its Dockerfile has no `USER`.",
+        "Create a non-root user in the Dockerfile and switch to it with `USER` before the entry point.",
+        "15 min", "fix(docker): run the image as a non-root user",
+        "A compromised container that runs as root is much easier to break out of.",
+    )),
+    (("base image",), _Advice(
+        "the Docker base image is not pinned.",
+        "Pin the base image to a digest (`FROM image@sha256:...`), or at least to an exact version tag.",
+        "15 min", "chore(supply-chain): pin the Docker base image",
+    )),
+    # ── Documentation and oversight (2027 roadmap) ──
+    (("no readme",), _Advice(
+        "the repository has no README.",
+        "Add a README that says what the system does, who it is for and its known limits.",
+        "30 min", "docs: add a README",
+    )),
+    (("docstring coverage",), _Advice(
+        "many public functions have no docstring.",
+        "Document the public functions on the AI code paths first: what goes in, what comes out and the limits.",
+        "Half day", "docs: document public AI functions",
+    )),
+    (("readme quality",), _Advice(
+        "the README says little about intended use and limits.",
+        "Extend the README with the intended use, the known limits and how to report a problem.",
+        "30-60 min", "docs: describe intended use and limits in the README",
+    )),
+    (("no human oversight",), _Advice(
+        "nothing in the code lets a person review, override or stop the AI.",
+        "Add a way for a person to review or override the AI's decisions and to switch it off, and record when they do.",
+        "Half day", "feat(oversight): add human review and override",
+    )),
+    (("declared operator role",), _Advice(
+        "the role you declared does not match what the code does.",
+        "Check which role applies. Pass the right one with `--role`, or keep yours if you know the code signal is misleading.",
+        "15 min", "docs(ai-act): confirm the operator role",
+    )),
+)
+
+
+def _specific_advice(name_lower: str) -> _Advice | None:
+    for keys, advice in _SPECIFIC_ADVICE:
+        if all(key in name_lower for key in keys):
+            return advice
+    return None
+
+
 def _describe_component(
+    comp: DiscoveredComponent,
+    bucket: Literal["ship_now", "enterprise_deals", "later_2027"],
+    high_risk_verticals: list[str],
+) -> tuple[str, str, str, str, str]:
+    """Return (what_is_wrong, why_it_matters_now, effort_estimate, suggested_pr_title, fix_hint).
+
+    Advice written for this gap wins; the area-level text is the fallback and
+    supplies the reason when the specific row has none of its own.
+    """
+    what, why, effort, pr_title, fix = _describe_by_category(comp, bucket, high_risk_verticals)
+    name_clean = _clean_text(comp.name)
+    # A finding from an ingested report keeps its own tool's wording and fix.
+    external = comp.component_type in {"claude_security_plugin", "external_security_sarif"}
+    advice = None if external else _specific_advice(name_clean.lower())
+    if advice is None:
+        return what, why, effort, pr_title, fix
+    loc = f" in `{comp.file_path}`" if comp.file_path else ""
+    return (f"{name_clean}{loc}: {advice.problem}", advice.why or why, advice.effort, advice.pr_title, advice.fix)
+
+
+def _describe_by_category(
     comp: DiscoveredComponent,
     bucket: Literal["ship_now", "enterprise_deals", "later_2027"],
     high_risk_verticals: list[str],
@@ -528,7 +879,7 @@ def _describe_component(
             "Exploitable in production today and mapped to EU AI Act Art. 15(4) cybersecurity resilience.",
             "1-2 hours",
             f"fix(security): resolve {_slug(name_clean, max_len=36)}",
-            "Replace unsafe dynamic execution (`eval`/`exec`/`shell=True`/`pickle`) with validated inputs, parameterized calls, and strict allowlists.",
+            "Open the file at the place shown and close the gap the title names, then scan again to confirm it is gone. `/ai-act-scan` shows the evidence behind it.",
         )
 
     if bucket == "enterprise_deals":
@@ -605,11 +956,11 @@ def _describe_component(
                 "Add a `tests/` suite covering prompt-injection refusal, schema validation, and domain accuracy/bias checks in CI.",
             )
         return (
-            f"{name_clean}{loc}: access-control, privilege, or infrastructure hardening gap.",
+            f"{name_clean}{loc}: a hardening gap that enterprise security reviews ask about.",
             "Enterprise buyers check least-privilege auth, tenant isolation, and cloud hardening during SOC 2 / GDPR security reviews.",
             "1-2 hours",
             f"fix(hardening): tighten {_slug(name_clean, max_len=36)}",
-            "Add authentication/RBAC checks, narrow tool/IAM permissions to least privilege, and validate external inputs at API boundaries.",
+            "Open the file at the place shown and close the gap the title names, then scan again to confirm it is gone. `/ai-act-scan` shows the evidence behind it.",
         )
 
     # Bucket 3: later_2027

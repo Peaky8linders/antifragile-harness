@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — the founder brief's advice now matches the gap
+
+Found on the same real repository as 0.18.1.
+
+- **Fix advice is written per gap.** Advice was chosen by area, so an SSRF in an
+  MCP tool was answered with "move credentials to environment variables", a
+  missing NetworkPolicy with "add RBAC checks", and an emotion-recognition
+  notice with a chatbot banner. Every gap an analyzer can raise now has its own
+  advice, effort and suggested PR title, and a test fails when a new gap has
+  none. A gap nobody has written advice for gets a plain "close the gap the
+  title names", not a guess.
+- **Naming a category is no longer performing it.** A compliance tool whose
+  enum listed the Act's categories, and whose pages explained Art. 50(3), was
+  reported as an emotion-recognition system and given a ship-blocker. The
+  emotion, deep-fake and AI-written-news surfaces now need a call, an import or
+  a dependency. Chat and content-generation surfaces are found as before.
+- A security review workflow that points to a missing instructions file is an
+  enterprise item, not a ship-blocker.
+
 ## [0.18.1] - 2026-12-03
 
 ### Fixed — scans of large repositories
