@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — the fix plan covers every gap
+
+Found on the same real repository as 0.18.1 and 0.18.2.
+
+- **Every open gap is in the fix plan.** The plan listed only what the tool can
+  write: three starter files for twelve gaps, and nothing for the
+  worst-scoring area. Gaps with no automatic fix are now listed as fixes to
+  make by hand, ship-blockers first, each with where it is, the effort and the
+  advice the founder brief gives for it. The MCP tool returns them as
+  `by_hand`.
+- **A call written about is not a call made.** `requests.post(...)` in a
+  docstring or a string was reported as an HTTP call with no timeout, a gap no
+  fix could close. Only a real call counts now.
+
+The `startup` and `regulatory` profiles only order starter files. A project
+with few weak areas gets the same plan from both.
+
 ## [0.18.2] - 2026-12-06
 
 ### Fixed — the founder brief's advice now matches the gap

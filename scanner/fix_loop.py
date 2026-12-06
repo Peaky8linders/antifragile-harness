@@ -65,6 +65,7 @@ logger = structlog.get_logger(__name__)
 __all__ = [
     "FixProposal",
     "FixLoopResult",
+    "ManualFix",
     "DETERMINISTIC_FIXERS",
     "REAL_FIXERS",
     "plan_fixes",
@@ -119,6 +120,16 @@ class FixProposal(BaseModel):
     change_summary: str = ""
 
 
+class ManualFix(BaseModel):
+    """A gap that no automatic fix or starter file closes: what to do by hand."""
+
+    title: str
+    where: str = ""
+    priority: Literal["ship_now", "enterprise_deals", "later_2027"] = "enterprise_deals"
+    fix: str = ""
+    effort: str = ""
+
+
 class FixLoopResult(BaseModel):
     """Outcome of a :func:`run_fix_loop` call.
 
@@ -139,6 +150,10 @@ class FixLoopResult(BaseModel):
     overall_delta: float
     dimension_deltas: dict[str, float] = Field(default_factory=dict)
     proposals: list[FixProposal] = Field(default_factory=list)
+    # Every gap still open that no real fix in ``proposals`` closes, with the
+    # advice the founder brief gives for it. Together with ``proposals`` this
+    # is the whole plan: no gap is left without a next step.
+    by_hand: list[ManualFix] = Field(default_factory=list)
     applied: list[str] = Field(default_factory=list)
     scaffolded: list[str] = Field(default_factory=list)
     skipped_regressions: list[str] = Field(default_factory=list)
@@ -1472,6 +1487,9 @@ def run_fix_loop(
         overall_delta=round(current.overall_compliance_pct - baseline.overall_compliance_pct, 1),
         dimension_deltas=dimension_deltas,
         proposals=proposals,
+        by_hand=_fixes_by_hand(
+            current, proposals, {*skipped_regressions, *unverified, *refused}
+        ),
         applied=applied,
         scaffolded=scaffolded,
         skipped_regressions=skipped_regressions,
@@ -1488,6 +1506,43 @@ def run_fix_loop(
         receipts_path=receipts_path,
         converged=True,
     )
+
+
+_PRIORITY_ORDER = {"ship_now": 0, "enterprise_deals": 1, "later_2027": 2}
+
+
+def _fixes_by_hand(scan: ScanResult, proposals: list[FixProposal], dropped: set[str]) -> list[ManualFix]:
+    """The open gaps a person has to close, each with advice written for that gap.
+
+    The plan used to list only what the tool can write. On a real repository
+    that was three starter files for twelve gaps, and the worst-scoring area
+    had no entry at all. A gap is left out here only when a real fix that is
+    still in the plan closes it (``dropped`` holds the ids that were rolled
+    back or refused). A starter file closes nothing by itself, so the gaps
+    around it stay listed.
+    """
+    from scanner.founder_triage import _classify_component_bucket, _describe_component
+
+    covered: set[tuple[str, str]] = set()
+    for proposal in proposals:
+        if proposal.action == "fix" and proposal.id not in dropped:
+            covered.update((title, proposal.closes_path) for title in proposal.closes)
+
+    manual: list[ManualFix] = []
+    seen: set[tuple[str, str]] = set()
+    for comp in scan.components:
+        if comp.compliance_impact != "gap":
+            continue
+        path = comp.file_path or ""
+        if (comp.name, path) in covered or (comp.name, "") in covered or (comp.name, path) in seen:
+            continue
+        seen.add((comp.name, path))
+        bucket = _classify_component_bucket(comp)
+        _what, _why, effort, _pr_title, fix = _describe_component(comp, bucket, [])
+        where = f"{path}:{comp.line_number}" if path and comp.line_number else path
+        manual.append(ManualFix(title=comp.name, where=where, priority=bucket, fix=fix, effort=effort))
+    manual.sort(key=lambda item: _PRIORITY_ORDER[item.priority])
+    return manual
 
 
 def _scaffold_limit(top_n: int | None, active: License) -> int:
@@ -1604,6 +1659,19 @@ def _render_markdown(result: FixLoopResult, *, applied_mode: bool) -> str:
         lines.append(f"    - Check: {p.verification}")
     if not result.proposals:
         lines.append("- Nothing to propose.")
+    if result.by_hand:
+        labels = {
+            "ship_now": "before shipping",
+            "enterprise_deals": "for enterprise deals",
+            "later_2027": "by 2 Dec 2027",
+        }
+        lines.append("")
+        lines.append(f"## Fixes to make by hand ({len(result.by_hand)})")
+        lines.append("No automatic fix covers these gaps. Each one is yours to close:")
+        for item in result.by_hand:
+            place = f" (`{item.where}`)" if item.where else ""
+            lines.append(f"- **{item.title}**{place}, {labels[item.priority]}, {item.effort}")
+            lines.append(f"    - {item.fix}")
     if result.already_present:
         lines.append("")
         lines.append(
