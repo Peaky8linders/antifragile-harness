@@ -420,3 +420,64 @@ def test_mcp_fix_apply_reports_starter_files_to_complete(tmp_path: Path) -> None
     assert len(done["starter_files_to_complete"]) == 3
     assert "not evidence" in done["note"]
     assert json.dumps(done).count("http") == 0
+
+
+# ─── A call written about is not a call made ────────────────────────────────
+
+DOCUMENTED_CALL = '''"""Detect image generation.
+
+A call such as ``requests.post(".../v1/images/generations")`` still counts,
+and so does requests.get(url) written in prose.
+"""
+
+EXAMPLE = "requests.get(url)"
+
+
+def marker() -> str:
+    return EXAMPLE
+'''
+
+REAL_CALLS = '''import requests
+
+
+def fetch(url, session):
+    first = requests.get(url)
+    second = requests.post(
+        url,
+        json={"a": 1},
+    )
+    safe = requests.get(url, timeout=5)
+    also_safe = requests.put(
+        url,
+        timeout=10,
+    )
+    return first, second, safe, also_safe, session.requests.delete(url)
+'''
+
+
+def _timeout_gap_lines(files: dict[str, str]) -> list[tuple[str, int | None]]:
+    from scanner.analyzers._base import AnalyzerContext
+    from scanner.analyzers.security_controls import analyze_security_controls
+
+    result = analyze_security_controls(AnalyzerContext(files=files, file_list=sorted(files)))
+    return [
+        (f.file_path, f.line_number)
+        for f in result.findings
+        if f.id.startswith("sec-http-timeout-missing-")
+    ]
+
+
+def test_an_http_call_in_a_docstring_or_string_is_not_a_missing_timeout() -> None:
+    """legit-ai was told to add a timeout to a call that exists only in a docstring."""
+    assert _timeout_gap_lines({"app/detector.py": DOCUMENTED_CALL}) == []
+
+
+def test_real_http_calls_without_a_timeout_are_each_reported_on_their_line() -> None:
+    assert _timeout_gap_lines({"app/client.py": REAL_CALLS}) == [
+        ("app/client.py", 5), ("app/client.py", 6), ("app/client.py", 15),
+    ]
+
+
+def test_a_file_that_does_not_parse_falls_back_to_the_text_check() -> None:
+    broken = "import requests\nrequests.get(url)\nrequests.get(url, timeout=3)\ndef broken(:\n"
+    assert _timeout_gap_lines({"app/broken.py": broken}) == [("app/broken.py", 2)]

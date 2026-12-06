@@ -189,6 +189,31 @@ def _call_window_has_timeout(content: str, start_line: int) -> bool:
     return bool(_TIMEOUT_KWARG_RE.search("\n".join(chunk_lines)))
 
 
+_HTTP_VERBS = frozenset({"get", "post", "put", "delete"})
+
+
+def _requests_calls_without_timeout(tree: ast.Module) -> set[int]:
+    """Lines where a real ``requests.<verb>(...)`` call has no ``timeout=`` argument.
+
+    The line is the one holding ``requests.<verb>``, which is where the text
+    search finds the call.
+    """
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        func = node.func
+        if func.attr not in _HTTP_VERBS:
+            continue
+        owner = func.value
+        owner_name = owner.id if isinstance(owner, ast.Name) else getattr(owner, "attr", "")
+        if owner_name != "requests":
+            continue
+        if not any(keyword.arg == "timeout" for keyword in node.keywords):
+            lines.add(func.end_lineno or node.lineno)
+    return lines
+
+
 def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
     findings: list[Finding] = []
     evidence_files: set[str] = set()
@@ -384,7 +409,15 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
         if stripped.startswith("#") or "search_files" in text or "_PATTERNS" in text:
             continue
         content = ctx.files.get(path, "")
-        if _call_window_has_timeout(content, line_no):
+        # The text search also finds `requests.post(...)` written in a
+        # docstring, a comment block or a string: a module that documents an
+        # API was reported for a call it never makes, and no fix could close
+        # the gap. When the file parses, only a real call counts.
+        tree = _cached_ast(ctx, path, content)
+        if tree is not None:
+            if line_no not in _requests_calls_without_timeout(tree):
+                continue
+        elif _call_window_has_timeout(content, line_no):
             continue
         findings.append(Finding(
             id=f"sec-http-timeout-missing-{line_no}",

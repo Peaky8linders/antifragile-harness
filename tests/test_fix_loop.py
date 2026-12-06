@@ -591,3 +591,72 @@ def test_cli_apply_reports_starter_files_waiting(chatbot, capsys):
     assert "Starter files written: 3" in out
     assert "## Starter files waiting for you" in out
     assert "starter file written (not evidence until completed)" in out
+
+
+# ─── The plan covers every gap, not only what the tool can write ────────────
+
+HAND_FIX_APP = '''"""Chat service."""
+import requests
+from fastapi import FastAPI
+from openai import OpenAI
+
+app = FastAPI()
+client = OpenAI()
+
+
+@app.post("/chat")
+def chat(message: str) -> dict:
+    requests.get("https://example.com/ping")
+    reply = client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": message}])
+    return {"reply": reply.choices[0].message.content}
+'''
+
+
+def _hand_fix_project(root: Path) -> Path:
+    (root / "app.py").write_text(HAND_FIX_APP, encoding="utf-8")
+    (root / "requirements.txt").write_text("fastapi\nopenai\nrequests\n", encoding="utf-8")
+    (root / "Dockerfile").write_text("FROM python:3.12\nCOPY . .\nCMD [\"python\", \"app.py\"]\n", encoding="utf-8")
+    return root
+
+
+def test_every_open_gap_is_in_the_plan_as_a_fix_or_a_hand_fix(tmp_path: Path) -> None:
+    """On legit-ai the plan had three starter files for twelve gaps."""
+    from scanner import scan_project
+
+    root = _hand_fix_project(tmp_path)
+    scan = scan_project(root)
+    result = run_fix_loop(root)
+
+    closed_by_a_fix = {title for p in result.proposals if p.action == "fix" for title in p.closes}
+    by_hand = {item.title for item in result.by_hand}
+    gaps = {c.name for c in scan.components if c.compliance_impact == "gap"}
+    assert gaps and gaps <= closed_by_a_fix | by_hand
+
+    # The timeout has a real fix in the plan, so it is not also a chore for a person.
+    assert "HTTP request missing explicit timeout=" in closed_by_a_fix
+    assert "HTTP request missing explicit timeout=" not in by_hand
+
+    docker = next(item for item in result.by_hand if item.title == "Missing USER directive")
+    assert docker.where == "Dockerfile" and "non-root user" in docker.fix
+    order = [item.priority for item in result.by_hand]
+    assert order == sorted(order, key=["ship_now", "enterprise_deals", "later_2027"].index)
+
+
+def test_hand_fixes_are_shown_in_the_markdown_and_the_concise_plan(tmp_path: Path) -> None:
+    from scanner.agent_views import BY_HAND_LIMIT, remediation_summary
+    from scanner.fix_loop import _render_markdown
+
+    result = run_fix_loop(_hand_fix_project(tmp_path))
+    markdown = _render_markdown(result, applied_mode=False)
+    assert f"## Fixes to make by hand ({len(result.by_hand)})" in markdown
+    assert "Missing USER directive" in markdown
+
+    summary = remediation_summary(result)
+    assert len(summary["by_hand"]) == min(len(result.by_hand), BY_HAND_LIMIT)
+    assert set(summary["by_hand"][0]) == {"title", "where", "fix"}
+    assert summary.get("by_hand_more", 0) == max(0, len(result.by_hand) - BY_HAND_LIMIT)
+
+
+def test_a_project_outside_the_act_gets_no_hand_fixes(tmp_path: Path) -> None:
+    (tmp_path / "tool.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    assert run_fix_loop(tmp_path).by_hand == []

@@ -252,6 +252,11 @@ def dossier_receipt(dossier: Any, output_path: str) -> dict[str, Any]:
     }
 
 
+# Gaps with no automatic fix, shown in the concise fix plan. Ship-blockers come
+# first, so the cut never hides one behind paperwork.
+BY_HAND_LIMIT = 8
+
+
 def remediation_summary(fix_result: Any) -> dict[str, Any]:
     data = fix_result.model_dump() if hasattr(fix_result, "model_dump") else dict(fix_result)
 
@@ -293,6 +298,14 @@ def remediation_summary(fix_result: Any) -> dict[str, Any]:
         "rolled_back": len(data.get("skipped_regressions") or []) + len(data.get("unverified") or []),
         "proposals": proposals,
     }
+    by_hand = data.get("by_hand") or []
+    if by_hand:
+        out["by_hand"] = [
+            {"title": item.get("title"), "where": item.get("where"), "fix": item.get("fix")}
+            for item in by_hand[:BY_HAND_LIMIT]
+        ]
+        if len(by_hand) > BY_HAND_LIMIT:
+            out["by_hand_more"] = len(by_hand) - BY_HAND_LIMIT
     if data.get("pending_scaffolds"):
         out["starter_files_to_complete"] = list(data["pending_scaffolds"])
         out["note"] = (
