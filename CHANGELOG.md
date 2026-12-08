@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — findings about things the code does not do
+
+Each item below was a finding on a real repository that turned out to be wrong
+when the flagged line was read.
+
+- **SSRF in an MCP tool.** `httpx.AsyncClient(timeout=timeout)` counted as a
+  fetch with a variable URL, so an MCP client posting to the server named in its
+  own config got a ship-blocker. For Python the check now follows a function's
+  input to the URL of an HTTP call, and only the part of a URL that chooses the
+  host counts. In JavaScript, a handler definition (`async fetch(request) {`)
+  and the proxy idiom `fetch(request)` no longer count.
+- **Lethal trifecta.** `@router.delete("/x")` counted as a destructive action,
+  pydantic's `get_secret_value()` as a secrets-manager read, and the words
+  "sensitive data" in a text block as data access. In source files the three
+  legs must now be in code, not in docstrings, comments or long text blocks.
+- **Security review workflow.** A workflow was reported as not running on pull
+  requests unless `pull_request` was the first key under `on:`, and its
+  instructions file as missing when the path was written under a YAML block
+  scalar (`key: >-`). The workflow is now read as YAML.
+- **Prompt used as a security control.** A table that quotes "do not delete
+  files" as a weak control was reported for relying on it. The restriction now
+  has to sit in a prompt: next to an LLM SDK, in a prompt or agent module, or
+  assigned to something named like a prompt.
+
 ## [0.18.3] - 2026-12-06
 
 ### Fixed — the fix plan covers every gap

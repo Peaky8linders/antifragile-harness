@@ -23,6 +23,7 @@ an MCP server, or an MCP config) so repos with no MCP surface return a neutral
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 
@@ -30,6 +31,7 @@ from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
     Finding,
+    _cached_ast,
     is_non_product_path,
     product_files,
     search_code_files,
@@ -70,11 +72,14 @@ _POISON_PATTERNS = [
 # Leg 2 — SSRF-exposed tool input (OWASP MCP05, MCP02).
 _HTTP_SINK_PATTERNS = [
     r"requests\.(get|post|put|delete|request)\s*\(\s*[a-zA-Z_]",
-    r"httpx\.(get|post|put|delete|AsyncClient|Client)\s*\(\s*[a-zA-Z_]",
+    r"httpx\.(get|post|put|delete|request|stream)\s*\(\s*[a-zA-Z_]",
     r"urllib\.request\.urlopen\s*\(\s*[a-zA-Z_]",
     r"\burlopen\s*\(\s*[a-zA-Z_]",
     r"aiohttp\.[A-Za-z_]+\s*\(\s*[a-zA-Z_]",
-    r"\bfetch\s*\(\s*[a-zA-Z_`$]",
+    # Not a handler definition (`async fetch(request) {`), and not the proxy
+    # idiom that forwards the incoming request to its origin (`fetch(request)`):
+    # a Cloudflare Worker doing exactly that was reported as an SSRF.
+    r"\bfetch\s*\(\s*(?!(?:request|req|event\.request)\s*[,)])(?![^()\n]*\)\s*\{)[a-zA-Z_`$]",
 ]
 _ALLOWLIST_PATTERNS = [
     r"allow(ed)?[_-]?(host|list|domain|url)",
@@ -156,6 +161,124 @@ def _first_match(content: str, patterns: list[str]) -> tuple[bool, str]:
             line = content[start : end if end != -1 else len(content)].strip()
             return True, line[:200]
     return False, ""
+
+
+# ── SSRF in Python: does a function hand its own input to an HTTP call as the URL? ──
+#
+# The text patterns above cannot tell `httpx.AsyncClient(timeout=timeout)` from
+# a fetch, or a URL the caller chose from one read out of server config. On a
+# real repository an MCP *client* that posts to its configured server was given
+# a ship-blocker for SSRF. For Python the tree answers the question directly.
+_HTTP_VERBS = frozenset({"get", "post", "put", "delete", "patch", "head", "request", "stream", "urlopen", "fetch"})
+_HTTP_LIBRARIES = frozenset({"requests", "httpx", "aiohttp", "urllib", "urllib3", "request"})
+_HTTP_HANDLE_RE = re.compile(r"client|session|http", re.IGNORECASE)
+_URL_NAME_RE = re.compile(r"url|uri|endpoint|link|href|host|domain|address|site|page|target", re.IGNORECASE)
+
+
+def _leading_name(node: ast.AST) -> str:
+    """The variable that decides where a URL expression points, or ``""``.
+
+    Only the start of a URL chooses the host: in ``f"{base}/tools/{name}"`` the
+    name ``base`` does and ``name`` does not.
+    """
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.JoinedStr) and node.values:
+        first = node.values[0]
+        return _leading_name(first.value) if isinstance(first, ast.FormattedValue) else ""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return _leading_name(node.left)
+    if isinstance(node, ast.Subscript):
+        return _leading_name(node.value)
+    if isinstance(node, ast.Call):
+        func = node.func
+        # arguments.get("url"), str(url), url.strip(), urljoin(url, path)
+        if isinstance(func, ast.Attribute) and func.attr in {"get", "strip", "format", "rstrip", "lstrip"}:
+            return _leading_name(func.value)
+        if node.args:
+            return _leading_name(node.args[0])
+    return ""
+
+
+def _receiver_name(func: ast.AST) -> str:
+    """`requests.get` -> "requests"; `self._http.post` -> "_http"; `urlopen` -> ""."""
+    if not isinstance(func, ast.Attribute):
+        return ""
+    owner = func.value
+    if isinstance(owner, ast.Name):
+        return owner.id
+    if isinstance(owner, ast.Attribute):
+        return owner.attr
+    if isinstance(owner, ast.Call):  # aiohttp.ClientSession().get(url)
+        return _receiver_name(owner.func) or getattr(owner.func, "id", "")
+    return ""
+
+
+def _python_ssrf_line(tree: ast.Module) -> int | None:
+    """Line of the first HTTP call whose URL is chosen by the enclosing function's input."""
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        arguments = function.args
+        params = {
+            a.arg for a in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+            if a.arg not in {"self", "cls"}
+        }
+        if arguments.vararg:
+            params.add(arguments.vararg.arg)
+        if arguments.kwarg:
+            params.add(arguments.kwarg.arg)
+        if not params:
+            continue
+        # One step of assignment: `target = arguments["url"]`, then `get(target)`.
+        assigned: dict[str, ast.AST] = {}
+        for node in ast.walk(function):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                assigned.setdefault(node.targets[0].id, node.value)
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            verb = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if verb not in _HTTP_VERBS:
+                continue
+            receiver = _receiver_name(func)
+            is_library = receiver in _HTTP_LIBRARIES or (not receiver and verb in {"urlopen", "fetch"})
+            if not is_library and not _HTTP_HANDLE_RE.search(receiver):
+                continue
+            url: ast.AST | None = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
+            if url is None:
+                position = 1 if verb in {"request", "stream"} else 0
+                url = node.args[position] if len(node.args) > position else None
+            if url is None:
+                continue
+            source = _leading_name(url)
+            wording = ast.unparse(url)
+            if source in assigned and source not in params:
+                wording += " " + ast.unparse(assigned[source])
+                source = _leading_name(assigned[source])
+            if source not in params:
+                continue
+            # `cache_client.get(key)` is not a fetch: a handle that is not an
+            # HTTP library by name needs an input that reads like an address
+            # (`url`, `arguments["endpoint"]`, `target`).
+            if not is_library and not _URL_NAME_RE.search(wording):
+                continue
+            return node.lineno
+    return None
+
+
+def _ssrf_sink(ctx: AnalyzerContext, path: str, content: str) -> tuple[bool, str]:
+    """(found?, evidence line) for an HTTP fetch driven by an input the caller controls."""
+    if path.endswith(".py"):
+        tree = _cached_ast(ctx, path, content)
+        if tree is not None:
+            line = _python_ssrf_line(tree)
+            if line is None:
+                return False, ""
+            lines = content.splitlines()
+            return True, lines[line - 1].strip()[:200] if 0 < line <= len(lines) else ""
+    return _first_match(content, _HTTP_SINK_PATTERNS)
 
 
 def _any_match(content: str, patterns: list[str]) -> bool:
@@ -283,7 +406,7 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
             ))
 
         # Leg 2 — SSRF-exposed tool input (OWASP MCP05, MCP02).
-        ok, line = _first_match(content, _HTTP_SINK_PATTERNS)
+        ok, line = _ssrf_sink(ctx, path, content)
         if ok and not _any_match(content, _ALLOWLIST_PATTERNS):
             file_had_gap = True
             findings.append(Finding(

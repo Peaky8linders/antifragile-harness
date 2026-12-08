@@ -36,9 +36,12 @@ from __future__ import annotations
 import re
 
 from scanner.analyzers._base import (
+    _CODE_EXTENSIONS,
     AnalyzerContext,
     AnalyzerResult,
     Finding,
+    _code_text,
+    _suffix,
     fold_text,
     is_test_path,
     may_contain_match,
@@ -71,7 +74,10 @@ _UNTRUSTED_INPUT_PATTERNS = [
 # data store: secrets manager, prod DB, document store with personal
 # data, payment / health / KYC data.
 _SENSITIVE_DATA_PATTERNS = [
-    r"\b(boto3|aws).*?secrets?manager|secrets?_manager|get_secret_value",
+    # A secrets-manager read names the secret it wants. pydantic's
+    # `SecretStr.get_secret_value()` takes no argument: it unwraps the app's own
+    # setting and was read as a privileged data store.
+    r"\b(boto3|aws).*?secrets?manager|secrets?_manager|get_secret_value\(\s*[^)\s]",
     r"hashicorp.*vault|vault\.(read|kv)|hvac\.",
     r"environ\[[\"']?(.*?(SECRET|API_KEY|PASSWORD|TOKEN)).*?[\"']?\]",
     r"customer(s)?\.(find|get|fetch|all)|patient(s)?\.|payment(s)?\.|kyc\.|pii\.",
@@ -88,7 +94,9 @@ _AUTONOMOUS_ACTION_PATTERNS = [
     r"slack.*?(post_message|chat\.postMessage)|discord.*?send",
     r"twilio.*?messages\.create|sms\.send",
     r"stripe.*?(charges|refunds|transfers)\.create|paypal.*?payments",
-    r"\.delete\(|\.drop\(|os\.remove|shutil\.rmtree|rm\s+-rf",
+    # Not on a decorator line: `@router.delete("/items")` declares an HTTP
+    # route, it deletes nothing.
+    r"^(?!\s*@)[^\n]*(\.delete\(|\.drop\(|os\.remove|shutil\.rmtree|rm\s+-rf)",
     r"git.*?(push|force.?push|reset.*?--hard)",
     r"kubectl.*?(apply|delete|scale)|helm.*?(install|upgrade|uninstall)",
     r"terraform.*?(apply|destroy)|cdk.*?(deploy|destroy)",
@@ -160,6 +168,13 @@ def analyze_lethal_trifecta(ctx: AnalyzerContext) -> AnalyzerResult:
         # fixture and dilutes the dimension scores the fixture lands on.
         if is_test_path(path):
             continue
+
+        # In source files the legs must be in code. Docstrings, comments and
+        # long text blocks talk about "personal data" and "webhooks" without
+        # touching either: a route module whose embedded skill description
+        # mentioned sensitive data was reported as reading it.
+        if _suffix(path) in _CODE_EXTENSIONS:
+            content = _code_text(ctx, path, content, False)[1]
 
         # Quick skip — most files won't have an LLM SDK or agent symbol.
         if not re.search(
