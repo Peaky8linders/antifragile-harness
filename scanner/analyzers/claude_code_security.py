@@ -39,6 +39,8 @@ import json
 import re
 from typing import Any
 
+import yaml
+
 from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
@@ -98,10 +100,40 @@ _UNSAFE_HOOK_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The path may sit on the next line under a YAML block scalar (`key: >-`). Read
+# as the value itself, `>-` was a file that never exists, and a workflow whose
+# instructions file was present was reported as missing it.
 _CUSTOM_INSTR_KEY_RE = re.compile(
-    r"custom[-_](?:security[-_]scan[-_])?instructions\s*:\s*['\"]?([^\s'\"#]+)",
+    r"custom[-_](?:security[-_]scan[-_])?instructions\s*:\s*(?:[>|][+-]?[ \t]*\r?\n\s*)?['\"]?([^\s'\"#]+)",
     re.IGNORECASE,
 )
+
+_PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+_ON_BLOCK_RE = re.compile(r"^(?:on|[\"']on[\"'])\s*:(.*(?:\n(?:[ \t]+.*|[ \t]*))*)", re.MULTILINE)
+
+
+def _runs_on_pull_request(workflow: str) -> bool:
+    """True when the workflow's ``on:`` lists a pull-request event, in any YAML form.
+
+    ``on: pull_request``, ``on: [push, pull_request]`` and a mapping all count,
+    wherever the event sits in it: the old check only saw ``pull_request`` when
+    it was the first key, so a workflow starting with ``workflow_dispatch:`` was
+    reported as never reviewing pull requests.
+    """
+    try:
+        parsed = yaml.safe_load(workflow)
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, dict):
+        # YAML 1.1 reads a bare `on` key as the boolean True.
+        triggers = parsed.get("on", parsed.get(True))
+        if isinstance(triggers, str):
+            return triggers in _PR_EVENTS
+        if isinstance(triggers, (list, dict)):
+            return any(str(event) in _PR_EVENTS for event in triggers)
+        return False
+    block = _ON_BLOCK_RE.search(workflow)
+    return bool(block and re.search(r"\bpull_request(_target)?\b", block.group(1)))
 
 # Self-reference guard so scanning this repo never self-matches this module.
 _SELF_SENTINEL = "_OFFICIAL_SECURITY_PLUGINS = frozenset("
@@ -276,7 +308,7 @@ def _audit_workflows(
         matched_pattern="ccs_action_present",
     ))
 
-    if re.search(r"on:\s*(?:\n\s+pull_request|\[\s*[^\]]*pull_request|\s*pull_request)", wf_content):
+    if _runs_on_pull_request(wf_content):
         findings.append(Finding(
             id="ccs-pr-trigger",
             category="claude_code_security",

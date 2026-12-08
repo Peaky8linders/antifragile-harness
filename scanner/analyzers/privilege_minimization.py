@@ -59,6 +59,17 @@ _PROMPT_CONSTRAINT_LANGUAGE = [
     r"do\s+not\s+output\s+(secrets?|api[_\s]?keys?|tokens?)",
 ]
 
+# The restriction has to be in a prompt. A file that only writes *about*
+# prompts (a table of excuses and rebuttals quoting "do not delete files" as a
+# bad control) is not relying on one. A shipped prompt is next to an LLM SDK,
+# in a prompt or agent module, or assigned to something named like a prompt.
+_PROMPT_CONTEXT_RE = re.compile(
+    r"system_?prompt|systemPrompt|\bprompt_?template|\binstructions\s*=|"
+    r"""["']role["']\s*:\s*["']system["']|SystemMessage\(|\bsystem\s*=""",
+    re.IGNORECASE,
+)
+_PROMPT_PATH_RE = re.compile(r"prompt|agent|assistant|persona", re.IGNORECASE)
+
 # ─── 2. LLM output → arbitrary code execution ────────────────────────────
 
 _OPEN_ENDED_EXEC = [
@@ -144,6 +155,12 @@ def analyze_privilege_minimization(ctx: AnalyzerContext) -> AnalyzerResult:
             if "scanner/analyzers/" in lowered:
                 continue
             if "/tests/" in lowered or lowered.startswith("tests/"):
+                continue
+            if not (
+                path in llm_files
+                or _PROMPT_PATH_RE.search(lowered)
+                or _PROMPT_CONTEXT_RE.search(ctx.files.get(path, ""))
+            ):
                 continue
             evidence_files.add(path)
             findings.append(Finding(
