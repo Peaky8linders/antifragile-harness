@@ -36,6 +36,8 @@ from scanner.analyzers._base import (
     product_files,
     search_code_files,
 )
+from scanner.analyzers._js_flow import JS_EXTENSIONS, local_imports
+from scanner.analyzers._js_flow import ssrf_line as js_ssrf_line
 from scanner.data.agentic_taxonomy import CompoundRiskType, ThreatCategory
 from scanner.data.role_obligations import (
     ROLE_DEPLOYER,
@@ -305,7 +307,30 @@ def _ssrf_sink(ctx: AnalyzerContext, path: str, content: str) -> tuple[bool, str
                 return False, ""
             lines = content.splitlines()
             return True, lines[line - 1].strip()[:200] if 0 < line <= len(lines) else ""
+    if path.lower().endswith(JS_EXTENSIONS):
+        hit = js_ssrf_line(content)
+        return (True, hit[1]) if hit else (False, "")
     return _first_match(content, _HTTP_SINK_PATTERNS)
+
+
+def _ssrf_in_helper(
+    ctx: AnalyzerContext, path: str, content: str, known: set[str], skip: set[str]
+) -> tuple[str, str] | None:
+    """(helper path, evidence line) when a module this server imports fetches an input URL.
+
+    Tools often hand the request to a small `http.ts` next to them. That file
+    names no MCP library, so nothing looked at it. One hop is followed: the
+    server's own relative imports.
+    """
+    for helper in local_imports(path, content, known):
+        if helper in skip:
+            continue
+        skip.add(helper)
+        source = ctx.files.get(helper, "")
+        hit = js_ssrf_line(source)
+        if hit and not _any_match(source, _ALLOWLIST_PATTERNS):
+            return helper, hit[1]
+    return None
 
 
 def _any_match(content: str, patterns: list[str]) -> bool:
@@ -389,8 +414,12 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
     active_surface_paths = {
         path for path, _line in search_code_files(ctx, _MCP_SURFACE_RE.pattern)
     } | {path for path, _line in search_code_files(ctx, _MCP_IMPORT_PATTERN)}
+    candidates = _candidate_files(ctx)
+    known_paths = {path for path, _content in candidates}
+    # Helper modules already looked at, and the servers themselves (checked as servers).
+    checked_helpers: set[str] = set(active_surface_paths)
 
-    for path, content in _candidate_files(ctx):
+    for path, content in candidates:
         if _SELF_SENTINEL in content:
             continue
         is_cfg = _is_mcp_config(path)
@@ -434,6 +463,11 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
 
         # Leg 2 — SSRF-exposed tool input (OWASP MCP05, MCP02).
         ok, line = _ssrf_sink(ctx, path, content)
+        ssrf_path = path
+        if not ok and path.lower().endswith(JS_EXTENSIONS):
+            in_helper = _ssrf_in_helper(ctx, path, content, known_paths, checked_helpers)
+            if in_helper:
+                ok, (ssrf_path, line) = True, in_helper
         if ok and not _any_match(content, _ALLOWLIST_PATTERNS):
             file_had_gap = True
             findings.append(Finding(
@@ -448,7 +482,7 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
                     "allow-listing / URL validation before the fetch. Art. 15(4)-(5) "
                     "cybersecurity."
                 ),
-                file_path=path, confidence=0.65,
+                file_path=ssrf_path, confidence=0.65,
                 compliance_impact="gap",
                 compliance_dimensions=["security"],
                 evidence_snippet=line,

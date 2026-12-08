@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — SSRF in JavaScript follows the address back to its source
+
+The JavaScript check was one text pattern: an HTTP call whose first argument is
+a variable.
+
+- **Fewer wrong reports.** The address is traced through the file's own
+  declarations. A request is reported only when the address comes from a
+  function's input. A constant declared a few lines up, an environment or
+  config value, a template that starts with fixed text, `new URL(path, BASE)`,
+  a call inside a comment or a string, and a `fetch` handler definition are
+  not reported.
+- **More real ones found.** `http.get`, `https.request`, `undici`, `ky`,
+  `axios({ url })`, `axios.request(...)`, `new Request(url)` and methods on
+  something named like an HTTP client now count, as does an address read from
+  the arguments object or destructured from it.
+- **Helper modules.** A request made by a module the server imports with a
+  relative path is reported in that module. Before, a file that named no MCP
+  library was never looked at.
+
+JavaScript is still not parsed: parameter names are collected per file, not
+per scope, and only one hop of imports is followed.
+
 ## [0.18.5] - 2026-12-08
 
 ### Fixed — MCP servers in TypeScript and JavaScript are checked
