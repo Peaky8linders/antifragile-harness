@@ -54,8 +54,23 @@ _MCP_SURFACE_PATTERNS = [
     r"\blist_tools\b|\bcall_tool\b|tools/(list|call)\b",
     r"\bmcpServers\b|\.well-known/mcp\b",
     r"\bTool\s*\(\s*name\s*=",
+    # TypeScript / JavaScript servers on the official SDK. `server.tool(...)`
+    # has no decorator and no Python import, so these servers were not seen as
+    # MCP code at all and none of their tools was checked.
+    r"\bnew\s+(McpServer|FastMCP|MCPServer)\s*\(",
+    r"\b(Stdio|StreamableHTTP|SSE)ServerTransport\b",
+    r"\.setRequestHandler\(\s*(CallTool|ListTools)RequestSchema\b",
+    r"\b(server|mcp|mcpServer)\.(tool|registerTool|addTool)\s*\(",
 ]
 _MCP_SURFACE_RE = re.compile("|".join(_MCP_SURFACE_PATTERNS), re.IGNORECASE)
+
+# An import of an MCP server library. The package name is inside a string, so
+# this is searched with string content kept (comments and docstrings are still
+# dropped). A detector table cannot match it: a table spells the quote as a
+# character class.
+_MCP_IMPORT_PATTERN = (
+    r"""(?:\bfrom|\brequire\(|\bimport\(|\bimport)\s*['"](?:@modelcontextprotocol/[\w./-]+|fastmcp|mcp-framework)['"]"""
+)
 
 # Leg 1 — tool-poisoning (MCPTox / OWASP MCP03, MCP06).
 _POISON_PATTERNS = [
@@ -79,14 +94,23 @@ _HTTP_SINK_PATTERNS = [
     # Not a handler definition (`async fetch(request) {`), and not the proxy
     # idiom that forwards the incoming request to its origin (`fetch(request)`):
     # a Cloudflare Worker doing exactly that was reported as an SSRF.
-    r"\bfetch\s*\(\s*(?!(?:request|req|event\.request)\s*[,)])(?![^()\n]*\)\s*\{)[a-zA-Z_`$]",
+    #
+    # The first argument has to be something the caller can choose: a variable,
+    # or a template that starts with one. A constant (`API_URL`), a template
+    # that starts with one (`${API_ORIGIN}/x`) or with a fixed address
+    # (`https://api.example.org/${id}`) cannot be pointed at another host.
+    r"\b(?:fetch|axios(?:\.(?:get|post|put|delete|patch|request))?|got(?:\.(?:get|post|put|delete))?)"
+    r"\s*\(\s*(?!(?:request|req|event\.request)\s*[,)])(?![^()\n]*\)\s*\{)"
+    r"(?:`\$\{\s*)?(?!(?-i:[A-Z][A-Z0-9_]*)\b)[a-zA-Z_$]",
 ]
 _ALLOWLIST_PATTERNS = [
     r"allow(ed)?[_-]?(host|list|domain|url)",
     r"ALLOWED_(HOSTS|DOMAINS|URLS)",
     r"urlparse\b[^\n]*\bhost",
     r"\bhostname\s+(in|not in)\b",
-    r"validate_url|is_allowed_url|check_host",
+    r"validate_?url|is_?allowed_?url|check_?host",
+    # JavaScript: `allowed.has(new URL(url).hostname)`, `u.hostname === "x"`.
+    r"\.(has|includes)\([^\n]*\bhostname\b|\bhostname\s*[!=]==?",
 ]
 
 # Leg 3 — internet-facing MCP server with no auth (OWASP MCP07 / RFC-9728).
@@ -95,6 +119,9 @@ _SERVER_HTTP_PATTERNS = [
     r"\.sse_app\(|\.streamable_http_app\(|streamable_http",
     r"host\s*=\s*[\"']0\.0\.0\.0[\"']",
     r"mcp\.run\s*\([^\n]*transport\s*=\s*[\"'](sse|http)",
+    # TypeScript SDK and FastMCP for TypeScript.
+    r"\b(StreamableHTTP|SSE)ServerTransport\b",
+    r"transportType\s*:\s*[\"'](sse|httpStream|http)[\"']",
 ]
 _AUTH_PATTERNS = [
     r"Authorization\b|\bBearer\b",
@@ -361,7 +388,7 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
     # docs, comments, or detector table must not turn their file into a server.
     active_surface_paths = {
         path for path, _line in search_code_files(ctx, _MCP_SURFACE_RE.pattern)
-    }
+    } | {path for path, _line in search_code_files(ctx, _MCP_IMPORT_PATTERN)}
 
     for path, content in _candidate_files(ctx):
         if _SELF_SENTINEL in content:

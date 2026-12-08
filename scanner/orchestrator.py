@@ -44,12 +44,16 @@ _LANGUAGE_EXTENSIONS = {
     ".rs": "Rust", ".go": "Go", ".r": "R", ".jl": "Julia",
     ".rb": "Ruby", ".c": "C", ".cpp": "C++", ".cs": "C#",
     ".swift": "Swift", ".kt": "Kotlin", ".scala": "Scala",
+    # Node's module-style extensions. A server written as `server.mjs` was not
+    # read at all, so no check ever saw it.
+    ".mjs": "JavaScript", ".cjs": "JavaScript", ".mts": "TypeScript", ".cts": "TypeScript",
 }
 
 _TEXT_EXTENSIONS = {
     ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".rs", ".go", ".r", ".jl",
     ".md", ".txt", ".yaml", ".yml", ".toml", ".cfg", ".json", ".ini", ".sh",
     ".dockerfile", ".tf", ".hcl", ".rb", ".c", ".cpp", ".cs", ".swift", ".kt",
+    ".mjs", ".cjs", ".mts", ".cts",
 }
 
 _SPECIAL_FILENAMES = {

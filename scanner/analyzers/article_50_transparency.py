@@ -179,7 +179,7 @@ _AI_TEXT_PUBLIC_PATTERNS = [
 _MAX_FINDINGS = 25
 _ROLES = [ROLE_PROVIDER, ROLE_DEPLOYER]
 
-_CODE_EXTS = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs")
+_CODE_EXTS = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 _DOC_EXTS = (".md", ".mdx", ".rst", ".txt", ".ipynb")
 
 _NON_PRODUCT_SEGMENTS = frozenset({
@@ -318,7 +318,7 @@ def _surface_regions(
         # only a mention. Runtime calls/imports prove an actual surface; visible
         # disclosure copy is checked separately by the control scan.
         return _py_callsites(tree, include_declarations=False)
-    if low.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")):
+    if low.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")):
         calls, copy = _ts_tokens_cached(ctx, path, content)
         return calls if executable_only else calls + copy
     return []
