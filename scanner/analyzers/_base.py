@@ -598,7 +598,7 @@ _CODE_EXTENSIONS: frozenset[str] = frozenset({
     ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".rs", ".go",
     ".r", ".jl", ".rb", ".c", ".cpp", ".cs", ".swift", ".kt",
     ".scala", ".sh", ".yaml", ".yml", ".toml", ".cfg", ".ini",
-    ".tf", ".hcl", ".dockerfile",
+    ".tf", ".hcl", ".dockerfile", ".mjs", ".cjs", ".mts", ".cts",
 })
 
 # Lines that define a detector rather than exhibit a pattern.
@@ -750,7 +750,7 @@ _HASH_COMMENT_EXTENSIONS = frozenset({
 })
 _SLASH_COMMENT_EXTENSIONS = frozenset({
     ".js", ".jsx", ".ts", ".tsx", ".java", ".rs", ".go", ".c", ".cpp",
-    ".h", ".cs", ".swift", ".kt", ".scala",
+    ".h", ".cs", ".swift", ".kt", ".scala", ".mjs", ".cjs", ".mts", ".cts",
 })
 _HASH_COMMENT_RE = re.compile(r"(?:^|(?<=\s))#")
 

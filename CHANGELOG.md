@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — MCP servers in TypeScript and JavaScript are checked
+
+- **Servers on the official TypeScript SDK are recognised as MCP code.** A
+  server was recognised by a Python decorator or import, so one that registers
+  tools with `server.tool(...)`, `registerTool(...)` or
+  `setRequestHandler(CallToolRequestSchema, ...)` was not checked at all. Its
+  tools are now checked for SSRF, poisoned descriptions and a network
+  transport with no authentication.
+- **`.mjs`, `.cjs`, `.mts` and `.cts` files are read.** They were skipped by
+  every check.
+- **SSRF in JavaScript looks at who chooses the host.** `axios` and `got` calls
+  count as well as `fetch`. A request to a constant (`API_URL`), to a template
+  that starts with one, or to a fixed address is not reported. A host check
+  written the JavaScript way (`allowed.has(new URL(url).hostname)`) clears it.
+
 ## [0.18.4] - 2026-12-08
 
 ### Fixed — findings about things the code does not do
