@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.18.7] - 2026-12-09
 
-### Fixed — SSRF follows the host, the scope and the callers
+### Fixed — SSRF follows the host, the scope and the list
 
 A review of 0.18.4–0.18.6 found SSRF findings that were wrong or missing on
 realistic MCP server code.
