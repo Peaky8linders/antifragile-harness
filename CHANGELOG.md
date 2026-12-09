@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — SSRF follows the host, the scope and the callers
+
+A review of 0.18.4–0.18.6 found SSRF findings that were wrong or missing on
+realistic MCP server code.
+
+- **The host is what follows the scheme.** `https://${host}/api`,
+  `"https://" + host`, `f"https://{host}"` and `https://api.example.org${path}`
+  were treated as fixed addresses because they start with fixed text. Only a
+  fixed start that reaches the path fixes the host. An input that reads like a
+  whole address (`url`, `href`, `target`) also replaces the base in
+  `new URL(url, BASE)` and `urljoin(BASE, url)`. A `path` under a base still
+  does not.
+- **JavaScript names mean what they are bound to where they are used.** A
+  parameter or `const` in another function no longer decides a name. Any
+  assignment in scope counts, and a parameter named `options` or `config` is
+  an input. `for (const url of urls)` and `urls.map(url => ...)` follow
+  `urls`, so mapping over a fixed list is not reported. Where the scope cannot
+  be read, a parameter of any function in the file still counts, as before.
+  Callers are not traced: a wrapper's parameter is an input whoever calls it,
+  so the MCP weather quickstart's `makeNWSRequest(url)` is still reported, in
+  every language.
+- **More requests are seen.** TypeScript type arguments (`axios.get<Page>(url)`,
+  `this.http.get<T>(url)`), `globalThis.fetch`, `client?.get`, a request inside
+  a conditional expression, and Python addresses read from an attribute
+  (`req.url`), an annotated or `:=` assignment, `a or b`, or any of several
+  assignments are now reported.
+- **Fewer things are taken for requests.** A TypeScript interface or overload
+  signature, a local function named `request`, a regular expression that
+  holds `//` or a quote, and a JSDoc example of `new McpServer(...)` are no
+  longer read as code. In Python, FastMCP's injected `ctx: Context`, a field
+  of a configuration object, and the links of a response are not inputs.
+- **Other fixes.** `*.test.mjs` and `*.spec.cts` files are tests. A server
+  behind the TypeScript SDK's `requireBearerAuth` is not reported as having no
+  authentication. A helper shared by a guarded server and an open one is still
+  reported for the open one. Python evidence points at the right line after a
+  form feed. The custom-instructions path is read after `>- # comment` and
+  `|2` headers. Deeply nested parentheses no longer take seconds, and a file
+  with hundreds of tools is checked in linear time.
+
 ## [0.18.6] - 2026-12-08
 
 ### Fixed — SSRF in JavaScript follows the address back to its source

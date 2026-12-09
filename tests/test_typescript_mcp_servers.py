@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from scanner import scan_project
-from scanner.analyzers._base import AnalyzerContext
+from scanner.analyzers._base import AnalyzerContext, is_non_product_path
 from scanner.analyzers.mcp_toolchain import analyze_mcp_toolchain
 
 
@@ -127,6 +127,23 @@ def test_an_http_server_that_checks_a_bearer_token_is_not() -> None:
     assert "mcp-server-no-auth" not in _ids(guarded)
 
 
+def test_an_http_server_behind_the_sdk_bearer_auth_middleware_is_not() -> None:
+    guarded = HTTP_SERVER.replace(
+        'import express from "express";',
+        'import express from "express";\nimport { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";',
+    ).replace('app.post("/mcp", async', 'app.post("/mcp", requireBearerAuth({ verifier }), async')
+    assert "mcp-server-no-auth" not in _ids(guarded)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["src/server.test.mjs", "src/server.spec.mts", "test/server.test.cjs", "src/server.spec.cts"],
+)
+def test_a_test_file_with_a_module_extension_is_not_product_code(path: str) -> None:
+    assert is_non_product_path(path)
+    assert _ids(SDK_HIGH_LEVEL, path) == set()
+
+
 def test_a_stdio_server_is_not_reported_as_internet_facing() -> None:
     assert "mcp-server-no-auth" not in _ids(SDK_HIGH_LEVEL)
 
@@ -148,6 +165,9 @@ def test_a_poisoned_tool_description_is_found_in_typescript() -> None:
         'import express from "express";\nconst server = express();\nserver.get("/", (req, res) => res.send("ok"));\n',
         # A detector table that spells the import as a pattern.
         "const PATTERNS = [/from\\s+['\"]@modelcontextprotocol\\//];\n",
+        # A utility whose usage note in a block comment shows a server.
+        "/**\n * Usage:\n *   const server = new McpServer({ name: 'x' });\n *   server.tool('get', {}, handler);\n */\n"
+        "export async function getText(url) {\n  return (await fetch(url)).text();\n}\n",
     ],
 )
 def test_code_that_is_not_an_mcp_server_is_left_alone(source: str) -> None:

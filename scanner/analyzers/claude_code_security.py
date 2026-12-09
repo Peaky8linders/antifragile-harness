@@ -102,9 +102,11 @@ _UNSAFE_HOOK_CMD_RE = re.compile(
 
 # The path may sit on the next line under a YAML block scalar (`key: >-`). Read
 # as the value itself, `>-` was a file that never exists, and a workflow whose
-# instructions file was present was reported as missing it.
+# instructions file was present was reported as missing it. The header may also
+# carry an indentation digit (`|2`, `>2-`, `|-2`) and a trailing `# comment`.
 _CUSTOM_INSTR_KEY_RE = re.compile(
-    r"custom[-_](?:security[-_]scan[-_])?instructions\s*:\s*(?:[>|][+-]?[ \t]*\r?\n\s*)?['\"]?([^\s'\"#]+)",
+    r"custom[-_](?:security[-_]scan[-_])?instructions\s*:\s*"
+    r"(?:[>|](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*(?:#[^\n]*)?\r?\n\s*)?['\"]?([^\s'\"#]+)",
     re.IGNORECASE,
 )
 

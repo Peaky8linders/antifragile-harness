@@ -123,8 +123,10 @@ class AnalyzerContext(BaseModel):
 # ─── Test-fixture exclusion (use/mention discipline) ────────────────────
 
 _FIXTURE_SEGMENTS = frozenset({"test", "tests", "__tests__", "fixture", "fixtures"})
+# `.test.mjs`, `.spec.cts` too: those files are read since 0.18.5, and a test
+# for an MCP server was being checked as the server itself.
 _FIXTURE_FILE_RE = re.compile(
-    r"(^|/)(test_[^/]+|conftest)\.py$|[^/]*\.(spec|test)\.[jt]sx?$", re.IGNORECASE
+    r"(^|/)(test_[^/]+|conftest)\.py$|[^/]*\.(spec|test)\.[cm]?[jt]sx?$", re.IGNORECASE
 )
 
 
