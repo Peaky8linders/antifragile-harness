@@ -100,6 +100,87 @@ def test_requests_the_caller_cannot_redirect_are_not_ssrf(tool: str) -> None:
     assert not _ssrf(MCP_HEADER + tool)
 
 
+@pytest.mark.parametrize(
+    ("signature", "call"),
+    [
+        # The host is whatever follows the scheme.
+        ("def fetch_doc(host: str)", "requests.get(f'https://{host}/api')"),
+        ("def fetch_doc(host: str)", "requests.get('https://' + host + '/api')"),
+        ("def fetch_doc(sub: str)", "requests.get(f'https://{sub}.example.org/x')"),
+        # An address read from an input object, not only a bare name.
+        ("def fetch_doc(req: Request)", "requests.get(req.url)"),
+        ("def fetch_doc(request: dict)", "httpx.get(request.params.arguments['url'])"),
+        ("def fetch_doc(params: Params)", "httpx.get(params.target.strip())"),
+        # An absolute or `//host` address replaces the base.
+        ("def fetch_doc(url: str)", "requests.get(urljoin(BASE_URL, url))"),
+    ],
+)
+def test_an_input_that_chooses_the_host_is_ssrf(signature: str, call: str) -> None:
+    assert _ssrf(MCP_HEADER + f"@mcp.tool()\n{signature} -> str:\n    return {call}.text\n")
+
+
+@pytest.mark.parametrize(
+    ("signature", "call"),
+    [
+        ("def doc(slug: str)", "requests.get(f'https://api.example.org/docs/{slug}')"),
+        ("def doc(slug: str)", "requests.get('https://api.example.org/docs/' + slug)"),
+        ("def doc(slug: str)", "requests.get(urljoin(BASE_URL, f'/docs/{slug}'))"),
+        ("def doc(self, slug: str)", "self.session.get(self.base_url, params={'q': slug})"),
+        ("def doc(slug: str)", "requests.get(settings.api_url, params={'q': slug})"),
+        # A configuration object handed in is server-side: an MCP client posting to its server.
+        ("def doc(config: Config)", "requests.get(config.url)"),
+        # A path under a configured base: the usual API-client wrapper.
+        ("def doc(self, path: str)", "self.session.get(urljoin(self.base_url, path))"),
+    ],
+)
+def test_an_input_below_a_fixed_host_or_a_configured_address_is_not_ssrf(signature: str, call: str) -> None:
+    assert not _ssrf(MCP_HEADER + f"@mcp.tool()\n{signature} -> str:\n    return {call}.text\n")
+
+
+def test_fastmcp_lifespan_context_and_response_links_are_not_inputs() -> None:
+    lifespan = (
+        "from mcp.server.fastmcp import Context\n\n"
+        "@mcp.tool()\nasync def forecast(city: str, ctx: Context) -> str:\n"
+        "    app = ctx.request_context.lifespan_context\n"
+        "    resp = await app.http.get(f'{app.base_url}/forecast', params={'q': city})\n"
+        "    return resp.text\n"
+    )
+    assert not _ssrf(MCP_HEADER + lifespan)
+    paginate = (
+        "@mcp.tool()\ndef issues(repo: str, session: requests.Session) -> list:\n"
+        "    url = f'https://api.github.com/repos/{repo}/issues'\n    found = []\n"
+        "    while url:\n        resp = session.get(url, timeout=10)\n        found += resp.json()\n"
+        "        url = resp.links.get('next', {}).get('url')\n    return found\n"
+    )
+    assert not _ssrf(MCP_HEADER + paginate)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    url: str = arguments['url']\n    return requests.get(url).text\n",
+        "    url = arguments.get('url') or DEFAULT_URL\n    return requests.get(url).text\n",
+        "    return requests.get(arguments['url'] if arguments else DEFAULT_URL).text\n",
+        "    args = arguments or {}\n    url = args['url']\n    return requests.get(url).text\n",
+        "    url = DEFAULT_URL\n    if 'url' in arguments:\n        url = arguments['url']\n    return requests.get(url).text\n",
+        "    if (url := arguments.get('url')):\n        return requests.get(url).text\n    return ''\n",
+    ],
+)
+def test_an_address_passed_through_local_variables_is_followed(body: str) -> None:
+    assert _ssrf(MCP_HEADER + "@mcp.tool()\nasync def call(name: str, arguments: dict) -> str:\n" + body)
+
+
+def test_a_variable_only_ever_set_to_a_fixed_address_is_not_ssrf() -> None:
+    body = "    url = DEFAULT_URL\n    url = url + '/status'\n    return requests.get(url, params={'q': name}).text\n"
+    assert not _ssrf(MCP_HEADER + "@mcp.tool()\ndef call(name: str) -> str:\n" + body)
+
+
+def test_the_evidence_is_the_line_of_the_call_even_after_a_form_feed() -> None:
+    source = MCP_HEADER + "\f\n@mcp.tool()\ndef fetch_doc(url: str) -> str:\n    \"\"\"Fetch.\"\"\"\n    return requests.get(url).text\n"
+    findings = analyze_mcp_toolchain(_ctx({"server.py": source})).findings
+    assert [f.evidence_snippet for f in findings if f.id == "mcp-tool-ssrf"] == ["return requests.get(url).text"]
+
+
 def test_an_allowlist_still_clears_a_real_sink() -> None:
     guarded = (
         MCP_HEADER + "ALLOWED_HOSTS = {'docs.example.org'}\n\n@mcp.tool()\ndef fetch_doc(url: str) -> str:\n"
@@ -258,6 +339,11 @@ def test_a_workflow_without_a_pull_request_trigger_is_still_reported(trigger: st
         "          custom-security-scan-instructions: >-\n            docs/security/scan.md\n",
         "          custom-security-scan-instructions: |\n            docs/security/scan.md\n",
         "          custom-security-scan-instructions: 'docs/security/scan.md'\n",
+        # A comment after the indicator, an indentation digit, both orders of digit and chomping.
+        "          custom-security-scan-instructions: >- # rules for the reviewer\n            docs/security/scan.md\n",
+        "          custom-security-scan-instructions: |2\n            docs/security/scan.md\n",
+        "          custom-security-scan-instructions: >2-\n            docs/security/scan.md\n",
+        "          custom-security-scan-instructions: |-2\n            docs/security/scan.md\n",
     ],
 )
 def test_the_instructions_path_is_read_from_a_block_scalar_too(instructions: str) -> None:

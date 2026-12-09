@@ -47,6 +47,7 @@ import structlog
 from pydantic import BaseModel, Field
 
 from scanner.analyzers._base import (
+    _FIXTURE_FILE_RE,
     AnalyzerContext,
     AnalyzerResult,
     Clauses,
@@ -56,6 +57,7 @@ from scanner.analyzers._base import (
     may_contain_match,
     required_literals,
 )
+from scanner.analyzers._js_flow import JS_EXTENSIONS
 from scanner.data.role_obligations import ROLE_DEPLOYER, ROLE_PROVIDER
 
 logger = structlog.get_logger(__name__)
@@ -179,7 +181,7 @@ _AI_TEXT_PUBLIC_PATTERNS = [
 _MAX_FINDINGS = 25
 _ROLES = [ROLE_PROVIDER, ROLE_DEPLOYER]
 
-_CODE_EXTS = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+_CODE_EXTS = (".py", *JS_EXTENSIONS)
 _DOC_EXTS = (".md", ".mdx", ".rst", ".txt", ".ipynb")
 
 _NON_PRODUCT_SEGMENTS = frozenset({
@@ -187,9 +189,9 @@ _NON_PRODUCT_SEGMENTS = frozenset({
     "sample", "samples", "doc", "docs", "script", "scripts", "demo", "demos",
     "benchmark", "benchmarks", "node_modules", "dist", "build",
 })
-_NON_PRODUCT_FILE_RE = re.compile(
-    r"(^|/)(test_[^/]+|conftest)\.py$|[^/]*\.(spec|test)\.[jt]sx?$", re.IGNORECASE
-)
+# The same test-file names as everywhere else; a private copy here missed
+# `.test.mjs` when the other one learned it.
+_NON_PRODUCT_FILE_RE = _FIXTURE_FILE_RE
 
 _DEFERRAL_RE = re.compile(
     r"roadmap|out[-\s]of[-\s]scope|not in scope|\bTODO\b|\bFIXME\b|planned|"
@@ -318,7 +320,7 @@ def _surface_regions(
         # only a mention. Runtime calls/imports prove an actual surface; visible
         # disclosure copy is checked separately by the control scan.
         return _py_callsites(tree, include_declarations=False)
-    if low.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")):
+    if low.endswith(JS_EXTENSIONS):
         calls, copy = _ts_tokens_cached(ctx, path, content)
         return calls if executable_only else calls + copy
     return []

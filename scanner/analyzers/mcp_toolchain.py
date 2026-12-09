@@ -36,7 +36,15 @@ from scanner.analyzers._base import (
     product_files,
     search_code_files,
 )
-from scanner.analyzers._js_flow import JS_EXTENSIONS, local_imports
+from scanner.analyzers._js_flow import (
+    CONFIG_ROOTS,
+    JS_EXTENSIONS,
+    URL_WORD_RE,
+    blank_strings,
+    local_imports,
+    prefix_fixes_host,
+    strip_comments,
+)
 from scanner.analyzers._js_flow import ssrf_line as js_ssrf_line
 from scanner.data.agentic_taxonomy import CompoundRiskType, ThreatCategory
 from scanner.data.role_obligations import (
@@ -73,6 +81,18 @@ _MCP_SURFACE_RE = re.compile("|".join(_MCP_SURFACE_PATTERNS), re.IGNORECASE)
 _MCP_IMPORT_PATTERN = (
     r"""(?:\bfrom|\brequire\(|\bimport\(|\bimport)\s*['"](?:@modelcontextprotocol/[\w./-]+|fastmcp|mcp-framework)['"]"""
 )
+_MCP_IMPORT_RE = re.compile(_MCP_IMPORT_PATTERN, re.IGNORECASE)
+
+
+def _js_mcp_code(content: str) -> bool:
+    """True when a JavaScript file is an MCP server in its code, not in a `/* */` comment.
+
+    The line search skips `//` comments but reads the lines of a block comment,
+    so a utility whose JSDoc usage note shows `new McpServer(...)` was checked
+    as a server and its `fetch(url)` reported.
+    """
+    code = strip_comments(content)
+    return bool(_MCP_SURFACE_RE.search(blank_strings(code)) or _MCP_IMPORT_RE.search(code))
 
 # Leg 1 — tool-poisoning (MCPTox / OWASP MCP03, MCP06).
 _POISON_PATTERNS = [
@@ -131,6 +151,10 @@ _AUTH_PATTERNS = [
     r"\boauth\b|OAuth",
     r"\.well-known/oauth",
     r"verify_token|require_auth|auth_middleware|authenticate\b",
+    # The TypeScript SDK's own auth: `requireBearerAuth({ verifier })` middleware
+    # and the `mcpAuthRouter` OAuth endpoints. `\bBearer\b` does not see inside
+    # `requireBearerAuth`, so a server behind it was reported as open.
+    r"requireBearerAuth|mcpAuth(Metadata)?Router|verifyAccessToken",
     r"RFC[-\s]?9728|\b9728\b",
 ]
 
@@ -201,32 +225,127 @@ def _first_match(content: str, patterns: list[str]) -> tuple[bool, str]:
 _HTTP_VERBS = frozenset({"get", "post", "put", "delete", "patch", "head", "request", "stream", "urlopen", "fetch"})
 _HTTP_LIBRARIES = frozenset({"requests", "httpx", "aiohttp", "urllib", "urllib3", "request"})
 _HTTP_HANDLE_RE = re.compile(r"client|session|http", re.IGNORECASE)
-_URL_NAME_RE = re.compile(r"url|uri|endpoint|link|href|host|domain|address|site|page|target", re.IGNORECASE)
 
 
-def _leading_name(node: ast.AST) -> str:
-    """The variable that decides where a URL expression points, or ``""``.
+def _added(node: ast.AST) -> list[ast.AST]:
+    """The operands of ``a + b + c``, left to right."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [*_added(node.left), *_added(node.right)]
+    return [node]
+
+
+def _after_fixed_text(prefix: str, follower: ast.AST | None) -> list[str]:
+    """The names that choose the host when ``follower`` comes right after the fixed ``prefix``."""
+    if follower is None or prefix_fixes_host(prefix):
+        return []
+    return _leading_names(follower)
+
+
+def _leading_names(node: ast.AST) -> list[str]:
+    """The variables that may decide where a URL expression points.
 
     Only the start of a URL chooses the host: in ``f"{base}/tools/{name}"`` the
-    name ``base`` does and ``name`` does not.
+    name ``base`` does and ``name`` does not. A fixed start that stops before
+    the host ends does not decide it: in ``f"https://{host}/api"`` ``host`` does.
+    ``a or b`` and ``a if c else b`` may be either.
     """
     if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.JoinedStr) and node.values:
-        first = node.values[0]
-        return _leading_name(first.value) if isinstance(first, ast.FormattedValue) else ""
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
-        return _leading_name(node.left)
-    if isinstance(node, ast.Subscript):
-        return _leading_name(node.value)
+        return [node.id]
+    if isinstance(node, (ast.Attribute, ast.Subscript)):
+        # req.url, request.params.arguments["url"]. A field of a configuration
+        # object (`config.url`, `settings.api_url`) is server-side, even when the
+        # object is passed in: an MCP client posts to the server it was configured with.
+        return [name for name in _leading_names(node.value) if name not in CONFIG_ROOTS]
+    if isinstance(node, (ast.Await, ast.NamedExpr)):
+        return _leading_names(node.value)
+    if isinstance(node, ast.BoolOp):
+        return [name for value in node.values for name in _leading_names(value)]
+    if isinstance(node, ast.IfExp):
+        return [*_leading_names(node.body), *_leading_names(node.orelse)]
+    if isinstance(node, ast.JoinedStr):
+        prefix = ""
+        for part in node.values:
+            if isinstance(part, ast.Constant):
+                prefix += str(part.value)
+            else:
+                return _after_fixed_text(prefix, getattr(part, "value", None))
+        return []
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        prefix = ""
+        for operand in _added(node):
+            if isinstance(operand, ast.Constant) and isinstance(operand.value, str):
+                prefix += operand.value
+            else:
+                return _after_fixed_text(prefix, operand)
+        return []
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        template, values = node.left, node.right
+        if isinstance(template, ast.Constant) and isinstance(template.value, str):
+            first = values.elts[0] if isinstance(values, ast.Tuple) and values.elts else values
+            return _after_fixed_text(template.value.split("%", 1)[0], first)
+        return _leading_names(template)
     if isinstance(node, ast.Call):
         func = node.func
-        # arguments.get("url"), str(url), url.strip(), urljoin(url, path)
-        if isinstance(func, ast.Attribute) and func.attr in {"get", "strip", "format", "rstrip", "lstrip"}:
-            return _leading_name(func.value)
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if (
+            name == "format" and isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Constant) and isinstance(func.value.value, str)
+        ):  # "https://{}/api".format(host)
+            return _after_fixed_text(func.value.value.split("{", 1)[0], node.args[0] if node.args else None)
+        if name == "urljoin" and len(node.args) > 1:
+            # The base decides, unless the second argument reads like a whole address
+            # (`url`, `href`, `target`): an absolute one replaces the base. A `path`
+            # under `self.base_url` is the usual API-client wrapper, not an SSRF.
+            joined = node.args[1]
+            return [*_leading_names(node.args[0]), *(_leading_names(joined) if URL_WORD_RE.search(ast.unparse(joined)) else [])]
+        # arguments.get("url"), str(url), url.strip(). `client.get(url)` is a request:
+        # its result is a response, not the receiver's value.
+        literal_key = not node.args or (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str))
+        if isinstance(func, ast.Attribute) and (name in {"strip", "format", "rstrip", "lstrip"} or (name == "get" and literal_key)):
+            return _leading_names(func.value)
+        if name in _HTTP_VERBS and isinstance(func, ast.Attribute):
+            return []  # `resp = await client.get(url)`: a response's links and fields are the server's
         if node.args:
-            return _leading_name(node.args[0])
-    return ""
+            return _leading_names(node.args[0])
+    return []
+
+
+def _assignments(function: ast.AST) -> dict[str, list[ast.AST]]:
+    """Every value assigned to each local name: plain, annotated and `:=` assignments."""
+    assigned: dict[str, list[ast.AST]] = {}
+    for node in ast.walk(function):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                assigned.setdefault(target.id, []).append(value)
+    return assigned
+
+
+def _chosen_by_input(
+    names: list[str], params: set[str], assigned: dict[str, list[ast.AST]], wording: list[str], seen: set[str]
+) -> bool:
+    """True when one of ``names`` is a parameter, or is assigned from one along some path.
+
+    Every assignment counts, not the first: `url = DEFAULT_URL` followed by
+    `url = arguments["url"]` is a URL the caller chooses. ``wording`` collects
+    the expressions passed through, for the address-word test.
+    """
+    for name in names:
+        if name in params:
+            return True
+        if name in seen:
+            continue
+        seen.add(name)
+        for value in assigned.get(name, ()):
+            wording.append(ast.unparse(value))
+            if _chosen_by_input(_leading_names(value), params, assigned, wording, seen):
+                return True
+    return False
 
 
 def _receiver_name(func: ast.AST) -> str:
@@ -243,6 +362,14 @@ def _receiver_name(func: ast.AST) -> str:
     return ""
 
 
+def _is_injected_context(annotation: ast.AST | None) -> bool:
+    """True for FastMCP's `ctx: Context` (or `Context[...]`, `RequestContext`): the server fills it in, not the caller."""
+    if isinstance(annotation, ast.Subscript):
+        annotation = annotation.value
+    name = annotation.attr if isinstance(annotation, ast.Attribute) else getattr(annotation, "id", "")
+    return isinstance(name, str) and name.endswith("Context")
+
+
 def _python_ssrf_line(tree: ast.Module) -> int | None:
     """Line of the first HTTP call whose URL is chosen by the enclosing function's input."""
     for function in ast.walk(tree):
@@ -251,7 +378,7 @@ def _python_ssrf_line(tree: ast.Module) -> int | None:
         arguments = function.args
         params = {
             a.arg for a in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
-            if a.arg not in {"self", "cls"}
+            if a.arg not in {"self", "cls"} and not _is_injected_context(a.annotation)
         }
         if arguments.vararg:
             params.add(arguments.vararg.arg)
@@ -259,11 +386,7 @@ def _python_ssrf_line(tree: ast.Module) -> int | None:
             params.add(arguments.kwarg.arg)
         if not params:
             continue
-        # One step of assignment: `target = arguments["url"]`, then `get(target)`.
-        assigned: dict[str, ast.AST] = {}
-        for node in ast.walk(function):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                assigned.setdefault(node.targets[0].id, node.value)
+        assigned = _assignments(function)
         for node in ast.walk(function):
             if not isinstance(node, ast.Call):
                 continue
@@ -281,17 +404,13 @@ def _python_ssrf_line(tree: ast.Module) -> int | None:
                 url = node.args[position] if len(node.args) > position else None
             if url is None:
                 continue
-            source = _leading_name(url)
-            wording = ast.unparse(url)
-            if source in assigned and source not in params:
-                wording += " " + ast.unparse(assigned[source])
-                source = _leading_name(assigned[source])
-            if source not in params:
+            wording = [ast.unparse(url)]
+            if not _chosen_by_input(_leading_names(url), params, assigned, wording, set()):
                 continue
             # `cache_client.get(key)` is not a fetch: a handle that is not an
             # HTTP library by name needs an input that reads like an address
             # (`url`, `arguments["endpoint"]`, `target`).
-            if not is_library and not _URL_NAME_RE.search(wording):
+            if not is_library and not URL_WORD_RE.search(" ".join(wording)):
                 continue
             return node.lineno
     return None
@@ -305,7 +424,9 @@ def _ssrf_sink(ctx: AnalyzerContext, path: str, content: str) -> tuple[bool, str
             line = _python_ssrf_line(tree)
             if line is None:
                 return False, ""
-            lines = content.splitlines()
+            # Split as the parser counts lines: `splitlines()` also breaks at a
+            # form feed or U+2028, and the evidence was then a line too early.
+            lines = re.split(r"\r\n|\r|\n", content)
             return True, lines[line - 1].strip()[:200] if 0 < line <= len(lines) else ""
     if path.lower().endswith(JS_EXTENSIONS):
         hit = js_ssrf_line(content)
@@ -320,15 +441,18 @@ def _ssrf_in_helper(
 
     Tools often hand the request to a small `http.ts` next to them. That file
     names no MCP library, so nothing looked at it. One hop is followed: the
-    server's own relative imports.
+    server's own relative imports. ``skip`` holds the servers and the helpers
+    already reported. A helper is skipped only once it has been reported, so a
+    guarded server that imports it does not hide it from an open one.
     """
     for helper in local_imports(path, content, known):
         if helper in skip:
             continue
-        skip.add(helper)
         source = ctx.files.get(helper, "")
+        if _any_match(source, _ALLOWLIST_PATTERNS):
+            continue
         hit = js_ssrf_line(source)
-        if hit and not _any_match(source, _ALLOWLIST_PATTERNS):
+        if hit:
             return helper, hit[1]
     return None
 
@@ -414,10 +538,14 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
     active_surface_paths = {
         path for path, _line in search_code_files(ctx, _MCP_SURFACE_RE.pattern)
     } | {path for path, _line in search_code_files(ctx, _MCP_IMPORT_PATTERN)}
+    active_surface_paths = {
+        path for path in active_surface_paths
+        if not path.lower().endswith(JS_EXTENSIONS) or _js_mcp_code(ctx.files.get(path, ""))
+    }
     candidates = _candidate_files(ctx)
     known_paths = {path for path, _content in candidates}
-    # Helper modules already looked at, and the servers themselves (checked as servers).
-    checked_helpers: set[str] = set(active_surface_paths)
+    # Helper modules already reported, and the servers themselves (checked as servers).
+    skip_helpers: set[str] = set(active_surface_paths)
 
     for path, content in candidates:
         if _SELF_SENTINEL in content:
@@ -465,11 +593,12 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
         ok, line = _ssrf_sink(ctx, path, content)
         ssrf_path = path
         if not ok and path.lower().endswith(JS_EXTENSIONS):
-            in_helper = _ssrf_in_helper(ctx, path, content, known_paths, checked_helpers)
+            in_helper = _ssrf_in_helper(ctx, path, content, known_paths, skip_helpers)
             if in_helper:
                 ok, (ssrf_path, line) = True, in_helper
         if ok and not _any_match(content, _ALLOWLIST_PATTERNS):
             file_had_gap = True
+            skip_helpers.add(ssrf_path)
             findings.append(Finding(
                 id="mcp-tool-ssrf",
                 category="mcp_toolchain",
