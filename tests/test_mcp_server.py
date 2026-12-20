@@ -402,12 +402,13 @@ def test_plugin_starts_its_bundled_engine_with_uv() -> None:
     assert list(servers) == [manifest["name"]]
     server = servers[manifest["name"]]
     assert server["command"] == "uvx"
-    # --native-tls: trust the system certificate store, or the first start fails
+    # --system-certs: trust the system certificate store, or the first start fails
     # behind antivirus or proxies that inspect HTTPS ("invalid peer certificate").
+    # uv 0.14.0 rejects this flag's older spelling; this one is accepted from 0.11.0.
     # --python ">=3.14": a Python that still gets bug fixes (uv uses an installed one
     # or downloads a current build once).
     assert server["args"] == [
-        "--native-tls", "--python", ">=3.14", "--from", "${CLAUDE_PLUGIN_ROOT}", "antifragile-scan-mcp",
+        "--system-certs", "--python", ">=3.14", "--from", "${CLAUDE_PLUGIN_ROOT}", "antifragile-scan-mcp",
     ]
 
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
