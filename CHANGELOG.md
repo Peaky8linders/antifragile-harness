@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added — a GitHub Action
+
+`uses: Peaky8linders/antifragile-harness@<tag or commit>` scans the checked-out
+repository in CI, writes the result to the job summary and produces a SARIF
+2.1.0 file that the caller can upload to code scanning. Outputs: `sarif-file`
+and `report-file`, the Markdown that went to the summary.
+
+- Inputs: `path`, `report` (`founder` or `full`), `sarif-file` and
+  `review-coverage`, which adds agent review and threat model coverage for the
+  repository. With a shallow checkout it says so instead of reporting dates it
+  cannot know.
+- It reports only. Failing a build on findings stays with `--gate`.
+- Caller values reach the script as environment variables, and the one action
+  it calls is pinned to a commit.
+- CI runs the action from the checkout on Linux, macOS and Windows.
+
 ## [0.19.0] - 2026-12-20
 
 ### Added — review coverage across repositories

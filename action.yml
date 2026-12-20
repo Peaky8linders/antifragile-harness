@@ -1,0 +1,92 @@
+name: Antifragile Harness scan
+description: >-
+  Offline EU AI Act and AI-security scan of the checked-out repository. Writes
+  the result to the job summary and a SARIF 2.1.0 file. Reports only: it never
+  fails the build on findings.
+author: Antifragile AI
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  path:
+    description: Folder to scan, relative to the workspace.
+    default: "."
+  report:
+    description: >-
+      What the job summary shows: "founder" for the short plain-English brief,
+      or "full" for scores per area and the top gaps.
+    default: founder
+  sarif-file:
+    description: Where to write the SARIF 2.1.0 report.
+    default: eu-ai-act.sarif.json
+  review-coverage:
+    description: >-
+      Set to "true" to add agent review and threat model coverage for this
+      repository to the summary. Needs full history (fetch-depth: 0 on
+      actions/checkout), because it reads commit dates.
+    default: "false"
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF 2.1.0 report that was written.
+    value: ${{ steps.scan.outputs.sarif-file }}
+  report-file:
+    description: Path of the Markdown report that was written to the job summary.
+    value: ${{ steps.scan.outputs.report-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      with:
+        enable-cache: false
+
+    - name: Scan
+      id: scan
+      shell: bash
+      # Caller values arrive as environment variables and are only ever used
+      # quoted, so nothing a caller passes becomes part of the script.
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        SCAN_PATH: ${{ inputs.path }}
+        REPORT: ${{ inputs.report }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        REVIEW_COVERAGE: ${{ inputs.review-coverage }}
+      run: |
+        set -euo pipefail
+
+        scan() {
+          uvx --system-certs --python ">=3.14" --from "$ACTION_PATH" antifragile-scan "$@"
+        }
+
+        case "$REPORT" in
+          founder) mode="--founder" ;;
+          full) mode="--markdown" ;;
+          *) echo "::error::report must be \"founder\" or \"full\", not \"$REPORT\""; exit 2 ;;
+        esac
+
+        report_file="$RUNNER_TEMP/antifragile-harness-report.md"
+        scan "$SCAN_PATH" "$mode" --sarif "$SARIF_FILE" > "$report_file"
+
+        # Coverage is about the repository, so it reads the workspace root.
+        if [ "$REVIEW_COVERAGE" = "true" ]; then
+          {
+            echo ""
+            echo "---"
+            echo ""
+            if [ "$(git -C "$GITHUB_WORKSPACE" rev-parse --is-shallow-repository 2>/dev/null || echo true)" = "true" ]; then
+              echo "**Review coverage was not measured.** It reads commit dates, and this"
+              echo "checkout has no full history. Set fetch-depth: 0 on actions/checkout."
+            else
+              scan "$GITHUB_WORKSPACE" --review-coverage --markdown
+            fi
+          } >> "$report_file"
+        fi
+
+        cat "$report_file" >> "$GITHUB_STEP_SUMMARY"
+        {
+          echo "sarif-file=$SARIF_FILE"
+          echo "report-file=$report_file"
+        } >> "$GITHUB_OUTPUT"
