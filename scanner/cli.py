@@ -357,6 +357,40 @@ def _run_cra_clock(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_review_coverage(args: argparse.Namespace, path: Path) -> int:
+    """``--review-coverage``: agent review and threat model across the checkouts under ``path``."""
+    from scanner.review_coverage import (
+        DEFAULT_MAX_AGE_DAYS,
+        ReviewCoverageReport,
+        compare_review_coverage,
+        format_review_coverage,
+        review_coverage,
+    )
+
+    previous = None
+    if args.review_coverage_previous:
+        try:
+            previous = ReviewCoverageReport.model_validate_json(
+                Path(args.review_coverage_previous).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            print(
+                f"error: could not read the previous run from {args.review_coverage_previous}",
+                file=sys.stderr,
+            )
+            return 2
+    max_age = DEFAULT_MAX_AGE_DAYS if args.threat_model_max_age is None else args.threat_model_max_age
+    try:
+        report = review_coverage(path, max_age_days=max_age)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if previous is not None:
+        report.changes = compare_review_coverage(previous, report)
+    print(format_review_coverage(report) if args.markdown else report.model_dump_json(indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="antifragile-scan",
@@ -580,6 +614,34 @@ def main(argv: list[str] | None = None) -> int:
             "submitted (anchors the final report, Art. 14(4)(c))."
         ),
     )
+    coverage_group = parser.add_argument_group(
+        "Review coverage",
+        "Separate from the EU AI Act scan: across the git checkouts at or directly under PATH, "
+        "how many run an agent review on pull requests and keep a current threat model.",
+    )
+    coverage_group.add_argument(
+        "--review-coverage",
+        action="store_true",
+        help=(
+            "Measure agent review and threat model coverage instead of running the EU AI Act scan. "
+            "Reads files and local git history only. Prints JSON, or a one-page report with --markdown."
+        ),
+    )
+    coverage_group.add_argument(
+        "--threat-model-max-age",
+        type=int,
+        default=None,
+        metavar="DAYS",
+        help=(
+            "With --review-coverage: a threat model counts as current when it changed no more "
+            "than DAYS before the repository's latest change (default: 90)."
+        ),
+    )
+    coverage_group.add_argument(
+        "--review-coverage-previous",
+        metavar="FILE",
+        help="With --review-coverage: the JSON of an earlier run, to list what changed since.",
+    )
     parser.add_argument(
         "--license",
         action="store_true",
@@ -705,6 +767,16 @@ def main(argv: list[str] | None = None) -> int:
     path = Path(args.path)
     if not path.exists():
         print(f"error: path does not exist: {path}", file=sys.stderr)
+        return 2
+
+    # Review coverage: its own report, never the EU AI Act scan.
+    if args.review_coverage:
+        return _run_review_coverage(args, path)
+    if args.threat_model_max_age is not None or args.review_coverage_previous:
+        print(
+            "error: --threat-model-max-age and --review-coverage-previous need --review-coverage",
+            file=sys.stderr,
+        )
         return 2
 
     # Cyber Resilience Act check: its own report, never the EU AI Act scan.

@@ -265,7 +265,7 @@ for inc in incidents_for_article("art15", limit=3):
 fix = run_fix_loop("./my-app", apply=False, profile="startup")  # dry-run plan; --apply to write
 ```
 
-**CLI:** `antifragile-scan ./my-app --founder` · `--markdown` · `--article art50` · `--cross-framework` · `--sarif [FILE]` · `--ingest-sarif FILE` · `--ingest-compliance-api FILE` · `--ingest-claude-security FILE` · `--save-baseline [FILE]` · `--diff-baseline [FILE]` · `--fix [--startup] [--apply]` · `--benchmark` · `--incidents art15` · `--ask "…"` · `--dossier` · `--graph` · `--settings` / `--set mode=assisted` · `--cra` · `--cra-clock TIME --cra-event EVENT` · `--license` / `--activate KEY` · `--gate [ship-now|new-gaps]`
+**CLI:** `antifragile-scan ./my-app --founder` · `--markdown` · `--article art50` · `--cross-framework` · `--sarif [FILE]` · `--ingest-sarif FILE` · `--ingest-compliance-api FILE` · `--ingest-claude-security FILE` · `--save-baseline [FILE]` · `--diff-baseline [FILE]` · `--fix [--startup] [--apply]` · `--benchmark` · `--incidents art15` · `--ask "…"` · `--dossier` · `--graph` · `--settings` / `--set mode=assisted` · `--cra` · `--cra-clock TIME --cra-event EVENT` · `--review-coverage` · `--license` / `--activate KEY` · `--gate [ship-now|new-gaps]`
 
 ---
 
@@ -332,6 +332,20 @@ maintainer: open an issue titled `[license]` on this repository to ask for one.
 - **An Art. 14 clock.** `antifragile-scan --cra-clock 2026-11-03T09:30:00+01:00 --cra-event actively_exploited_vulnerability --markdown` prints the 24-hour and 72-hour deadlines and the final-report rule; add `--cra-measure-available-at TIME` or, for `--cra-event severe_incident`, `--cra-notification-submitted-at TIME` to date the final report. It only calculates. It does not file a notification or record that one was made.
 
 **What it does not do yet:** security-update and support-period checks, the Annex VII documentation pack, drafting a notification for the reporting platform, a CRA report or dossier, and a crosswalk to other frameworks. It never says a product is compliant or certified, and the scope step is a repository heuristic: whether the CRA applies to you also depends on facts a repository cannot show (Art. 2, Art. 3(22)). Use it with counsel.
+
+## Review coverage across repositories
+
+`antifragile-scan ~/code --review-coverage --markdown` reads every git checkout at or directly under a folder and reports, on one page, how many run an agent review on pull requests and how many keep a current threat model. It is separate from the EU AI Act scan and changes none of its results.
+
+The metric comes from Anthropic's article [Seven security projects for defenders to start now](https://claude.com/resources/articles/seven-security-projects-defenders-start-now) (18 December 2026): "the share of repositories with a required agent review and a current threat model". This project is not affiliated with Anthropic.
+
+- **Agent review.** A workflow in the repository's own `.github/workflows` that runs a known review action on pull requests: the Claude Security plugin, the Claude Code security review action, the Claude Code action or Qodo PR-Agent. A commented-out step does not count, and neither does a workflow that never sees a pull request. A reviewer's config file (`.coderabbit.yaml`, `.pr_agent.toml`) is shown but never counted, because it does not show that the app is installed.
+- **Threat model.** A `THREAT_MODEL.md` or `threat-model.md` at the root or under `docs/`, `security/`, `.github/`, `.claude/` or `.claude-security/`. It is current when its last commit is no more than 90 days behind the repository's latest change; set the window with `--threat-model-max-age DAYS`.
+- **A dated baseline.** Every run carries the time it was measured. Save the JSON, then pass it back with `--review-coverage-previous FILE` to list what changed since, repository by repository.
+
+It reads files and local git history only.
+
+**What it does not check:** whether the review is *required* before a merge (that lives in the host's branch rules, which a checkout does not contain), whether an app-based reviewer is active, whether the threat model was updated alongside each change that affects it, and what the review finds. Two checkouts of the same repository under one folder are counted twice.
 
 ## Feedback and exceptions
 
