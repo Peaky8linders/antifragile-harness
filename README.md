@@ -281,7 +281,7 @@ permissions:
 steps:
   - uses: actions/checkout@v4
   - id: scan
-    uses: Peaky8linders/antifragile-harness@main
+    uses: Peaky8linders/antifragile-harness@v0.20.0
   - uses: github/codeql-action/upload-sarif@v3
     with:
       sarif_file: ${{ steps.scan.outputs.sarif-file }}
