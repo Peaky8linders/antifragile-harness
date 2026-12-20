@@ -231,3 +231,32 @@ def test_install_pattern_reads_both_spellings_and_skips_uninstall() -> None:
         assert match is not None and match.groups() == ("a", "b"), line
     assert _PLUGIN_INSTALL.search("claude plugin uninstall a@b") is None
     assert _PLUGIN_INSTALL.search("/plugin marketplace add owner/repo") is None
+
+
+# Assembled rather than written out, so this file does not trip its own guard.
+_REMOVED_UV_FLAG = "--native" + "-tls"
+
+
+def test_no_shipped_file_passes_the_tls_flag_uv_removed() -> None:
+    """uv 0.14.0 exits with an error on this flag (deprecated since 0.11.0).
+
+    The plugin starts its server and runs every command through uv, so one copy
+    of the flag left in a manifest, command or skill is a plugin that does not
+    start for anyone on a current uv. The changelog keeps its history.
+    """
+    offenders: list[str] = []
+    for path in _tracked_files():
+        if path.name == "CHANGELOG.md":
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            if _REMOVED_UV_FLAG in line:
+                offenders.append(f"{path.relative_to(REPO_ROOT)}:{number}")
+
+    assert not offenders, (
+        f"uv 0.14.0 rejects `{_REMOVED_UV_FLAG}`; use `--system-certs` (uv 0.11.0 or later):\n  "
+        + "\n  ".join(offenders)
+    )

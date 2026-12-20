@@ -27,6 +27,22 @@ many keep a current threat model. The metric is the one named in Anthropic's
 - Separate from the EU AI Act scan: no dimension, question or score changes.
   Command line only for now; no slash command or MCP tool was added.
 
+### Fixed — the plugin starts on uv 0.14.0
+
+uv 0.14.0 (17 December 2026) removed `--native-tls`, deprecated since 0.11.0,
+and exits with an error when it is passed. The plugin started its MCP server
+with that flag and every slash command and skill ran the engine with it, so on
+a current uv the server did not start and the commands failed.
+
+- Every uv call now passes `--system-certs`, which uv accepts from 0.11.0
+  onwards and which does the same thing: trust the system certificate store, so
+  the first start also works behind antivirus software or a proxy that inspects
+  HTTPS. This is in the plugin manifest, the commands, the skills, the README's
+  examples for other MCP clients and the server's own error text.
+- uv older than 0.11.0 does not know `--system-certs`: run `uv self update`.
+- A test now fails if the removed flag returns to any tracked file other than
+  this changelog.
+
 ## [0.18.7] - 2026-12-09
 
 ### Fixed — SSRF follows the host, the scope and the list
