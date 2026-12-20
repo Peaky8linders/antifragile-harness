@@ -269,6 +269,26 @@ fix = run_fix_loop("./my-app", apply=False, profile="startup")  # dry-run plan; 
 
 ---
 
+## In CI
+
+The repository is also a GitHub Action. It scans the checked-out code, writes the result to the job summary and produces a SARIF 2.1.0 file. It reports only and never fails the build on findings.
+
+```yaml
+permissions:
+  contents: read
+  security-events: write   # only for the upload step
+
+steps:
+  - uses: actions/checkout@v4
+  - id: scan
+    uses: Peaky8linders/antifragile-harness@main
+  - uses: github/codeql-action/upload-sarif@v3
+    with:
+      sarif_file: ${{ steps.scan.outputs.sarif-file }}
+```
+
+Pin the action to a release tag or a commit in your own pipeline. Inputs: `path` (default `.`), `report` (`founder` for the short brief, `full` for scores per area), `sarif-file`, and `review-coverage` (`"true"` adds [review coverage](#review-coverage-across-repositories) for this repository; it needs `fetch-depth: 0` on `actions/checkout` because it reads commit dates). The upload step is optional: leave it out and the SARIF file stays in the workspace.
+
 ## Plans
 
 Scanning, the founder brief, every report and all 13 MCP tools are free and open source. Three

@@ -85,3 +85,38 @@ jobs:
       - name: Show which Pythons uv found or downloaded
         if: always()
         run: uv python list --only-installed
+
+  # The reusable action (action.yml), run from this checkout the way a caller's
+  # workflow runs it, on each OS a caller may use.
+  action:
+    name: reusable action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run the action on the sample project
+        id: scan
+        uses: ./
+        with:
+          path: tests/fixtures/sample_project
+          sarif-file: sample.sarif.json
+          review-coverage: "true"
+
+      - name: Check what it produced
+        shell: bash
+        env:
+          SARIF_FILE: ${{ steps.scan.outputs.sarif-file }}
+          REPORT_FILE: ${{ steps.scan.outputs.report-file }}
+        run: |
+          set -euo pipefail
+          test "$SARIF_FILE" = "sample.sarif.json"
+          grep -q '"version": *"2.1.0"' "$SARIF_FILE"
+          grep -q "Founder AI Compliance Brief" "$REPORT_FILE"
+          grep -q "Agent review and threat model coverage" "$REPORT_FILE"
