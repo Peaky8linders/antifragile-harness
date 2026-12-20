@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added — review coverage across repositories
+
+`antifragile-scan PATH --review-coverage` measures, across the git checkouts at
+or directly under `PATH`, how many run an agent review on pull requests and how
+many keep a current threat model. The metric is the one named in Anthropic's
+"Seven security projects for defenders to start now" (18 December 2026).
+
+- **Only what a checkout shows.** A review counts when a workflow in the
+  repository's own `.github/workflows` runs a known review action on pull
+  requests. A reviewer's config file is listed and not counted. Whether the
+  review is required before a merge is reported as not checked on every run.
+- **A threat model has an age.** It is current when its last commit is no more
+  than 90 days behind the repository's latest change
+  (`--threat-model-max-age DAYS`). A document with no commit is "age unknown"
+  and is not counted.
+- **A dated baseline.** Each run carries the time it was measured;
+  `--review-coverage-previous FILE` lists what changed since an earlier run.
+- Separate from the EU AI Act scan: no dimension, question or score changes.
+  Command line only for now; no slash command or MCP tool was added.
+
 ## [0.18.7] - 2026-12-09
 
 ### Fixed — SSRF follows the host, the scope and the list
