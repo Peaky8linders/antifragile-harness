@@ -56,7 +56,7 @@ def test_a_planted_start_up_program_comes_first_with_its_place(tmp_path: Path) -
     assert status.fix_now[0].file_path == ".gemini/settings.json"
     assert status.agents == ["Gemini CLI"]
     text = format_agent_security(report)
-    assert "1 of 1 repository" in text.replace("**", "") and "`.gemini/settings.json:1`" in text
+    assert "**1 thing to fix now.**" in text and "`.gemini/settings.json:1`" in text
 
 
 def test_it_works_on_a_product_without_any_ai_in_it(tmp_path: Path) -> None:
@@ -120,6 +120,92 @@ def test_the_command_line_prints_the_report_and_json(tmp_path: Path, capsys: pyt
     assert capsys.readouterr().out.startswith("# Coding agent security check")
     assert main([str(repo), "--agent-security"]) == 0
     assert json.loads(capsys.readouterr().out)["repositories"][0]["fix_now"]
+
+
+# ─── Reading the report ─────────────────────────────────────────────────
+
+
+def test_one_repository_reads_as_one(tmp_path: Path) -> None:
+    repo = checkout(tmp_path / "app")
+    put(repo, "CLAUDE.md", "Run `pytest` before you commit.\n")
+    text = format_agent_security(agent_security(repo, now=NOW))
+    assert "Checked `app` on 20 December 2026." in text
+    assert "**Nothing to fix now.**" in text
+    assert "of 1 repository" not in text and "each folder" not in text
+
+
+def test_a_next_step_in_one_repository_names_its_file(tmp_path: Path) -> None:
+    repo = checkout(tmp_path / "app")
+    put(repo, "package-lock.json", "{}")
+    text = format_agent_security(agent_security(repo, now=NOW))
+    assert "In `package-lock.json`." in text
+
+
+def test_a_folder_lists_the_repositories_that_need_something_and_names_the_rest(tmp_path: Path) -> None:
+    put(checkout(tmp_path / "api"), ".claude/settings.json", json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}))
+    put(checkout(tmp_path / "site"), "package-lock.json", "{}")
+    put(checkout(tmp_path / "worker"), "CLAUDE.md", "Run `pytest` before you commit.\n")
+    text = format_agent_security(agent_security(tmp_path, now=NOW))
+    assert f"Checked 3 repositories under `{tmp_path.name}` on 20 December 2026." in text
+    assert "**Something to fix now in 1 of 3 repositories.**" in text
+    rows = [line for line in text.splitlines() if line.startswith("| `")]
+    assert [row.split("`")[1] for row in rows] == ["api", "site"]
+    assert "Nothing matched in the other repositories: `worker`." in text
+
+
+def test_a_folder_with_nothing_to_fix_says_so_plainly(tmp_path: Path) -> None:
+    for name in ("api", "site"):
+        put(checkout(tmp_path / name), "package-lock.json", "{}")
+    text = format_agent_security(agent_security(tmp_path, now=NOW))
+    assert "**Nothing to fix now in any of the 2 repositories.**" in text
+    assert "0 of 2" not in text
+
+
+def test_one_step_with_different_details_is_written_once(tmp_path: Path) -> None:
+    """The waiting period read three times over for npm, uv, and both."""
+    put(checkout(tmp_path / "a"), "package-lock.json", "{}")
+    put(checkout(tmp_path / "b"), "uv.lock", "version = 1\n")
+    c = checkout(tmp_path / "c")
+    put(c, "package-lock.json", "{}")
+    put(c, "uv.lock", "version = 1\n")
+    text = format_agent_security(agent_security(tmp_path, now=NOW))
+    assert text.count("New package releases are installed the moment they appear") == 1
+    assert text.count("Poisoned releases are usually found within hours") == 1
+    npm = next(line for line in text.splitlines() if "min-release-age=7" in line)
+    uv = next(line for line in text.splitlines() if "exclude-newer" in line)
+    assert npm.endswith("In `a`, `c`.") and uv.endswith("In `b`, `c`.")
+
+
+def test_a_folder_without_agent_files_does_not_read_as_clean(tmp_path: Path) -> None:
+    put(tmp_path, "notes.txt", "hello\n")
+    text = format_agent_security(agent_security(tmp_path, now=NOW))
+    assert "No coding agent files, CI workflows or package settings were found" in text
+    assert "Nothing to fix now" not in text and "Nothing matched" not in text
+
+
+def test_an_mcp_server_without_a_version_has_a_plain_title(tmp_path: Path) -> None:
+    repo = checkout(tmp_path / "app")
+    put(repo, ".mcp.json", json.dumps({"mcpServers": {"a": {"command": "npx", "args": ["-y", "some-server"]}}}))
+    report = agent_security(repo, now=NOW)
+    assert [i.title for i in report.repositories[0].next_steps] == ["MCP server in agent settings has no fixed version"]
+    assert "rug-pull" not in format_agent_security(report)
+
+
+def test_a_file_that_was_not_read_says_why(tmp_path: Path) -> None:
+    repo = checkout(tmp_path / "app")
+    put(repo, "CLAUDE.md", "x" * (600 * 1024))
+    put(repo, ".claude/settings.json", "{")
+    (item,) = agent_security(repo, now=NOW).repositories[0].look_once
+    assert "`CLAUDE.md` is larger than 512 KB" in item.what_to_do
+    assert "`.claude/settings.json` could not be parsed" in item.what_to_do
+    assert "their format" not in item.what_to_do
+
+
+def test_the_slash_command_prefers_the_mcp_tool() -> None:
+    """The Bash route asks the user for permission and starts a second engine."""
+    text = (Path(__file__).parents[1] / "commands" / "agent-security.md").read_text(encoding="utf-8")
+    assert "If the scanner MCP server is connected, call `check_agent_security" in text
+    assert text.index("check_agent_security") < text.index("uvx")
 
 
 # ─── The rest of the harness ────────────────────────────────────────────

@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.21.0] - 2026-12-21
 
 ### Added — is it safe to open this repository with a coding agent?
 
@@ -69,6 +69,26 @@ Cursor and Grok Build, GitHub Copilot and VS Code files.
   starts from the repository itself (a plugin's own `uvx --from
   ${PLUGIN_ROOT}`, or the team's own `node server.js`). A server started
   through a shell or a container runner never counts as one.
+- **Found in a real run over 53 local repositories.** The agent security
+  report now reads as a founder would want it:
+  - One repository says "Checked `app`" and "Nothing to fix now" instead of
+    "0 of 1 repository".
+  - A folder of checkouts lists only the repositories with something to do
+    and names the rest in one line.
+  - A step whose details differ by repository (npm or uv, which actions) is
+    written once, each detail with where it applies. It used to repeat three
+    times.
+  - A folder with no agent files no longer reads as clean.
+  - An unread file says why: too large, or not parseable.
+  - `mcp-unpinned-server` carries a plain title there.
+- `/agent-security` calls the `check_agent_security` MCP tool when the server
+  is connected. Before, it ran `uvx` through Bash, which asks for permission
+  and starts a second engine.
+- `pm-overgrant-github-repo-write` no longer fires on page copy that ends in
+  the word "repo" (`title: "Paste your repo",`). A `"repo"` string or a scope
+  key is still checked.
+- `log-print-instead` no longer counts `print()` in a CI workflow or other
+  config file, where it writes to the job log.
 ## [0.20.0] - 2026-12-20
 
 ### Added — a GitHub Action

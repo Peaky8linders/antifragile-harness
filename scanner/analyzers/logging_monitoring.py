@@ -14,6 +14,8 @@ from scanner.analyzers._base import (
     search_files,
 )
 
+_CONFIG_SUFFIXES = (".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".conf")
+
 
 def analyze_logging_monitoring(ctx: AnalyzerContext) -> AnalyzerResult:
     findings: list[Finding] = []
@@ -134,7 +136,11 @@ def analyze_logging_monitoring(ctx: AnalyzerContext) -> AnalyzerResult:
     # Code files only: README / docs code samples are not the product's logging.
     print_matches = search_code_files(ctx, r"^\s*print\s*\(")
     # Filter to non-test source files
-    print_in_source = [(p, s) for p, s in print_matches if not is_test_path(p) and "__pycache__" not in p]
+    # A script inside a CI workflow or other config prints to its job log, which is fine.
+    print_in_source = [
+        (p, s) for p, s in print_matches
+        if not is_test_path(p) and "__pycache__" not in p and not p.lower().endswith(_CONFIG_SUFFIXES)
+    ]
     structured = any(f.id.startswith("log-structured") for f in findings)
     if print_in_source and not structured:
         findings.append(Finding(

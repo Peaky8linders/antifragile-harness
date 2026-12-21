@@ -353,3 +353,14 @@ def test_author_checks_on_both_sides_of_an_or_still_guard_it(tmp_path: Path) -> 
         "github.event.comment.author_association == 'MEMBER') && github.event_name == 'issue_comment'\n",
     ))
     assert ids(tmp_path) == set()
+
+
+def test_one_action_pinned_by_tag_reads_as_one(tmp_path: Path) -> None:
+    put(tmp_path, ".github/workflows/x.yml", (
+        "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - uses: someone/action@v1\n        with:\n          token: ${{ secrets.TOKEN }}\n"
+    ))
+    (item,) = [f for f in analyze_coding_agent_security(build_analyzer_context(tmp_path)).findings
+               if f.id == "cas-ci-unpinned-action"]
+    assert "`someone/action@v1` runs next to secrets" in item.description
+
