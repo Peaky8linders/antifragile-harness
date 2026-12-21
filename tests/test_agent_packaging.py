@@ -56,6 +56,18 @@ def test_the_portable_manifest_follows_the_agent_plugins_schema() -> None:
     assert all(server["type"] == "stdio" for server in mcp["mcpServers"].values())
 
 
+def test_the_antigravity_manifest_follows_its_published_schema() -> None:
+    """https://antigravity.google/schemas/v1/plugin.json allows no other fields."""
+    manifest = load(".antigravity-plugin/plugin.json")
+    allowed = {
+        "$schema", "name", "displayName", "description", "version", "disabled", "logo", "suggestedPrompts",
+        "skills", "author", "homepage", "repository", "license", "keywords", "extensions",
+    }
+    assert set(manifest) - allowed == set()
+    # An agent-plugins.org $schema here would make Antigravity read mcp.json instead of mcp_config.json.
+    assert manifest["$schema"] == "https://antigravity.google/schemas/v1/plugin.json"
+
+
 def test_cursor_points_at_the_shared_skills_and_its_own_mcp_file() -> None:
     cursor = load(".cursor-plugin/plugin.json")
     assert (ROOT / cursor["skills"]).is_dir() and (ROOT / cursor["mcpServers"]).is_file()
