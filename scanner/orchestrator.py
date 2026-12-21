@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 import structlog
 
+from scanner.agent_files import CodingAgentFiles, collect_coding_agent_files
 from scanner.analyzers import (
     AnalyzerContext,
     AnalyzerResult,
@@ -111,6 +112,19 @@ def _safe_read(path: Path) -> str | None:
         return path.read_text(encoding="utf-8", errors="replace")
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def agent_config_files(root: Path, coding_agent_files: CodingAgentFiles) -> dict[str, str]:
+    """Claude Code's project settings, plus personal settings somebody committed by mistake.
+
+    ``settings.local.json`` is private by design, so it is read only when git
+    tracks it: then it applies to everyone who clones the repository.
+    """
+    configs = _collect_agent_config_files(root)
+    committed = ".claude/settings.local.json"
+    if committed in coding_agent_files.texts:
+        configs[committed] = coding_agent_files.texts[committed]
+    return configs
 
 
 def _collect_agent_config_files(root: Path) -> dict[str, str]:
@@ -343,12 +357,14 @@ def build_analyzer_context(root: Path | str, *, role: str | None = None) -> Anal
     if not root_path.is_dir():
         raise ValueError(f"Not a directory: {root_path}")
     loaded = _load_project_files(root_path)
+    coding_agent_files = collect_coding_agent_files(root_path)
     return AnalyzerContext(
         files=loaded.files,
         file_list=loaded.file_list,
         binary_files=loaded.binary_files,
         languages=dict(loaded.languages),
-        agent_config_files=_collect_agent_config_files(root_path),
+        agent_config_files=agent_config_files(root_path, coding_agent_files),
+        coding_agent_files=coding_agent_files,
         extracted_role=role,
     )
 
@@ -399,14 +415,15 @@ def scan_project(
     files, file_list, binary_files = loaded.files, loaded.file_list, loaded.binary_files
     languages, total_files, total_size = loaded.languages, loaded.total_files, loaded.total_size
     pending_scaffolds = loaded.pending_scaffolds
-    agent_config_files = _collect_agent_config_files(root_path)
+    coding_agent_files = collect_coding_agent_files(root_path)
 
     ctx = AnalyzerContext(
         files=files,
         file_list=file_list,
         binary_files=binary_files,
         languages=dict(languages),
-        agent_config_files=agent_config_files,
+        agent_config_files=agent_config_files(root_path, coding_agent_files),
+        coding_agent_files=coding_agent_files,
         extracted_role=role,
     )
     analyzer_results = run_all_analyzers(ctx)

@@ -430,3 +430,10 @@ def test_scanner_benchmark_is_deterministic_with_perfect_precision_and_recall():
     assert r1.precision == 1.0
     assert r1.recall == 1.0
     assert r1.f1 == 1.0
+
+
+def test_the_benchmark_measures_the_coding_agent_checks_with_decoys():
+    report = run_scanner_benchmark()
+    (cas,) = [a for a in report.per_analyzer if a.analyzer_id == "coding_agent_security"]
+    assert cas.true_positives >= 5 and cas.true_negatives >= 5, cas
+    assert cas.precision == cas.recall == 1.0

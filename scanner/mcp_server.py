@@ -289,7 +289,6 @@ def _resolve_area(area: str | None) -> set[str] | None:
 
 _SCAN_CACHE: OrderedDict[tuple, Any] = OrderedDict()
 _SCAN_CACHE_SIZE = 4
-_CLAUDE_CONFIG_GLOBS = ("settings.json", "settings.local.json", "*.md", "hooks/*.json", "commands/*.md")
 
 
 def _project_fingerprint(root: Path) -> str:
@@ -298,14 +297,11 @@ def _project_fingerprint(root: Path) -> str:
     Cheap next to a scan (stat only, no reads), and any edit — including one
     the agent just applied — changes it, so a cached result is never stale.
     """
+    from scanner.agent_files import walk_agent_files
     from scanner.orchestrator import _walk_project_files
 
     digest = hashlib.sha256()
-    entries: list[Path] = list(_walk_project_files(root))
-    claude_dir = root / ".claude"
-    if claude_dir.is_dir():
-        for pattern in _CLAUDE_CONFIG_GLOBS:
-            entries.extend(sorted(claude_dir.glob(pattern)))
+    entries: list[Path] = [*_walk_project_files(root), *walk_agent_files(root)]
     for path in entries:
         try:
             stat = path.stat()
@@ -746,6 +742,32 @@ def tool_founder_triage(
     return triage.model_dump()
 
 
+def tool_check_agent_security(path: str = ".", response_format: str = "detailed") -> dict:
+    """What opening the repositories at *path* with a coding agent could run.
+
+    *path* is one checkout, or a folder whose direct subfolders are checkouts.
+    Works for any product, AI or not; no score. ``"concise"`` returns the
+    one-page markdown report and two counts, ``"detailed"`` every item.
+    """
+    from scanner.agent_security import agent_security, format_agent_security
+
+    try:
+        resolved = _validate_scan_path(path)
+    except ValueError as exc:
+        return {"error": str(exc), "path": _clean_str(path, 120)}
+    try:
+        report = agent_security(resolved)
+    except Exception:  # raised while reading the folder's files: the message may be planted text
+        return {"error": "the check stopped on an unexpected file in this folder", "path": _clean_str(path, 120)}
+    if not _is_detailed(response_format):
+        return {
+            "repositories": len(report.repositories),
+            "needing_a_fix": report.needing_a_fix,
+            "report_markdown": format_agent_security(report),
+        }
+    return report.model_dump()
+
+
 def tool_export_sarif(
     path: str = ".",
     output_path: str = "eu-ai-act.sarif.json",
@@ -1096,7 +1118,8 @@ def build_server():  # noqa: ANN201  (returns MCPServer/FastMCP — type only av
         "27002/42001, NIST AI RMF, GDPR, OWASP), ingest_security_reports (Claude Code Security, "
         "SARIF, Claude Compliance API), remediation_loop (fix plan; writes only with apply=true), "
         "export_sarif, generate_dossier, generate_visual_graph, regulatory_applicability, "
-        "get_article, list_dimensions, incidents, agentic_taxonomy. Responses are concise by "
+        "get_article, list_dimensions, incidents, agentic_taxonomy, and check_agent_security (is it "
+        "safe to open a repository with a coding agent; any product). Responses are concise by "
         "default; pass response_format='detailed' for full data. If is_ai_system is false the Act "
         "does not apply: never quote a compliance percentage for it."
     )
@@ -1305,6 +1328,17 @@ def build_server():  # noqa: ANN201  (returns MCPServer/FastMCP — type only av
         """
         return _respond(tool_incidents(key, limit, response_format))
 
+    def check_agent_security(path: str = ".", response_format: Literal["concise", "detailed"] = "concise") -> str:
+        """Is it safe to open these repositories with a coding agent? Any product, AI or not.
+
+        Checks a checkout, or each one in a folder, for start-up commands, hidden instructions,
+        switched-off approvals, CI agents strangers can start and weak package settings. No score.
+        """
+        out = tool_check_agent_security(path, response_format)
+        if views.normalize_response_format(response_format) == "concise" and "report_markdown" in out:
+            return str(out["report_markdown"])
+        return _respond(out)
+
     def agentic_taxonomy(risk_id: str | None = None) -> str:
         """Agentic compound-risk guidance with provenance for each mitigation.
 
@@ -1327,6 +1361,7 @@ def build_server():  # noqa: ANN201  (returns MCPServer/FastMCP — type only av
     _register("list_dimensions", list_dimensions, read_only=True)
     _register("incidents", incidents, read_only=True)
     _register("agentic_taxonomy", agentic_taxonomy, read_only=True)
+    _register("check_agent_security", check_agent_security, read_only=True)
     _compact_registered_schemas(mcp)
 
     return mcp

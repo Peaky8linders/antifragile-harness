@@ -462,6 +462,54 @@ def _any_match(content: str, patterns: list[str]) -> bool:
     return ok
 
 
+# A shell or container runner hides what it starts, so it never counts as fixed.
+_WRAPPERS = frozenset({"bash", "sh", "zsh", "dash", "fish", "cmd", "powershell", "pwsh", "env", "wsl", "docker", "podman", "nerdctl"})
+
+
+def _program(command: object) -> str:
+    first = (str(command).split() or [""])[0]
+    name = re.split(r"[/\\]", first.lower())[-1]
+    for suffix in (".exe", ".cmd", ".bat"):
+        name = name.removesuffix(suffix)
+    return name
+
+
+def reports_unpinned(content: str) -> bool:
+    """Whether ``mcp-unpinned-server`` is reported for a configuration file's text."""
+    return (
+        _any_match(content, _SERVER_REF_PATTERNS)
+        and not _any_match(content, _PINNED_PATTERNS)
+        and not _only_fixed_servers(content)
+    )
+
+
+def _only_fixed_servers(content: str) -> bool:
+    """Every server starts from this repository or names an exact version.
+
+    The plugin's own engine (`uvx --from ${PLUGIN_ROOT} ...`) or the team's own
+    `node server.js` has no upstream that could swap it. A remote URL does.
+    """
+    from scanner.analyzers._agent_common import floating_package
+
+    try:
+        parsed = json.loads(content)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    servers = [
+        server
+        for key in ("mcpServers", "servers")
+        if isinstance(parsed.get(key), dict)
+        for server in parsed[key].values()
+    ]
+    return bool(servers) and all(
+        isinstance(server, dict) and server.get("command") and not server.get("url")
+        and _program(server["command"]) not in _WRAPPERS and not floating_package(server)
+        for server in servers
+    )
+
+
 def _is_mcp_config(path: str) -> bool:
     """True for a file conventionally used as an MCP client configuration.
 
@@ -657,7 +705,7 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
         # Leg 4 — unpinned / rug-pullable MCP server ref in config (OWASP MCP04).
         if is_cfg:
             ok, line = _first_match(content, _SERVER_REF_PATTERNS)
-            if ok and not _any_match(content, _PINNED_PATTERNS):
+            if ok and not _any_match(content, _PINNED_PATTERNS) and not _only_fixed_servers(content):
                 file_had_gap = True
                 findings.append(Finding(
                     id="mcp-unpinned-server",

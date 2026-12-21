@@ -13,6 +13,7 @@ Defensive-only hardening guide for startups shipping with **Claude Code**, **Cla
 - Hardening `.claude/settings.json`, enterprise **managed settings**, or `.mcp.json`
 - Setting up **Claude Code Security** (`claude-security@claude-plugins-official`, `/threat-model`, `/claude-security`, `/security-review`, `security-guidance@claude-plugins-official`)
 - Fixing findings from `mcp_toolchain`, `claude_code_security`, or `/ai-act-security-review`
+- For Gemini CLI, Antigravity, Codex, Cursor, Copilot and VS Code settings, agents in CI, or a planted start-up command, use `coding-agent-security` instead
 - Preventing accidental `.env` or API-key commits in Claude Code
 - Exporting and auditing **Anthropic Claude Compliance API** (`/v1/compliance/*`) logs & user preferences offline
 - Enabling Claude Code **OpenTelemetry** audit trails or PR security review CI + SARIF 2.1.0 pipelines

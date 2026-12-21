@@ -391,6 +391,19 @@ def _run_review_coverage(args: argparse.Namespace, path: Path) -> int:
     return 0
 
 
+def _run_agent_security(args: argparse.Namespace, path: Path) -> int:
+    """``--agent-security``: what opening these repositories with a coding agent could run."""
+    from scanner.agent_security import agent_security, format_agent_security
+
+    try:
+        report = agent_security(path)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(format_agent_security(report) if args.markdown else report.model_dump_json(indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="antifragile-scan",
@@ -643,6 +656,15 @@ def main(argv: list[str] | None = None) -> int:
         help="With --review-coverage: the JSON of an earlier run, to list what changed since.",
     )
     parser.add_argument(
+        "--agent-security",
+        action="store_true",
+        help=(
+            "Check PATH, or every git checkout directly under it, for coding-agent risks: start-up commands, hidden "
+            "instructions, switched-off approvals, CI agents strangers can start, and package settings. Works for "
+            "any product; no EU AI Act scan. Add --markdown for a one-page report."
+        ),
+    )
+    parser.add_argument(
         "--license",
         action="store_true",
         help="Show the license in effect on this machine (plan, licensee, expiry). Checked offline.",
@@ -778,6 +800,10 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    # Coding agent security: its own report, for any product, AI or not.
+    if args.agent_security:
+        return _run_agent_security(args, path)
 
     # Cyber Resilience Act check: its own report, never the EU AI Act scan.
     if args.cra:

@@ -437,8 +437,8 @@ def test_plugin_manifest_lives_in_claude_plugin_dir_and_versions_agree() -> None
 
     assert manifest["name"] == "antifragile-harness"
     assert not manifest["name"].startswith("claude-")  # reserved prefix
-    # One name for plugin, marketplace and the legacy manifest, so the install
-    # id stays antifragile-harness@antifragile-harness.
+    # One name for plugin, marketplace and the root Agent Plugins manifest (read by
+    # Codex and Copilot), so the install id stays antifragile-harness@antifragile-harness.
     assert market["name"] == legacy["name"] == manifest["name"]
     assert manifest["version"] == legacy["version"] == version
     assert isinstance(manifest["author"], dict) and manifest["author"]["name"]

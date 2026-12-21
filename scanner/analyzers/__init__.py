@@ -28,6 +28,7 @@ from scanner.analyzers.cicd_dockerfile import analyze_cicd_dockerfile
 from scanner.analyzers.claude_code_security import analyze_claude_code_security
 from scanner.analyzers.cloud_deployment import analyze_cloud_deployment
 from scanner.analyzers.cloudformation_k8s import analyze_cloudformation_k8s
+from scanner.analyzers.coding_agent_security import analyze_coding_agent_security
 from scanner.analyzers.configuration import analyze_configuration
 from scanner.analyzers.data_pipeline import analyze_data_pipeline
 from scanner.analyzers.documentation import analyze_documentation
@@ -80,6 +81,7 @@ ANALYZER_REGISTRY: dict[str, Callable[[AnalyzerContext], AnalyzerResult]] = {
     # Agentic supply-chain & AI-DevSecOps analyzers
     "mcp_toolchain": analyze_mcp_toolchain,
     "claude_code_security": analyze_claude_code_security,
+    "coding_agent_security": analyze_coding_agent_security,
 }
 
 
@@ -148,6 +150,16 @@ _DEFAULT_TAXONOMY_TAGS: dict[str, dict[str, Any]] = {
         "compound_risk_type": CompoundRiskType.cascading.value,
         "threat_categories": [
             ThreatCategory.tool_misuse_privilege_escalation.value,
+            ThreatCategory.autonomous_cyber_exploit.value,
+        ],
+        "applicable_roles": list(_PROVIDER_DEPLOYER_MFR),
+    },
+    "coding_agent_security": {
+        # A planted start-up command, a poisoned instruction file or an open CI
+        # agent acts with the developer's or the pipeline's own access.
+        "compound_risk_type": CompoundRiskType.cascading.value,
+        "threat_categories": [
+            ThreatCategory.prompt_injection.value,
             ThreatCategory.autonomous_cyber_exploit.value,
         ],
         "applicable_roles": list(_PROVIDER_DEPLOYER_MFR),

@@ -427,6 +427,9 @@ def _classify_component_bucket(comp: DiscoveredComponent) -> Literal["ship_now",
         return "ship_now"
     if severity == "critical":
         return "ship_now"
+    if comp_type == "coding_agent_security":
+        # Its severity is set per finding: medium ones are hardening, not an open door.
+        return "ship_now" if severity == "high" else "enterprise_deals"
     if comp_type in {"claude_security_plugin", "external_security_sarif"} and severity in {"critical", "high"}:
         return "ship_now"
     if comp_type in {"mcp_toolchain", "claude_code_security", "lethal_trifecta", "agent_cascade"}:
@@ -506,6 +509,103 @@ _SPECIFIC_ADVICE: tuple[tuple[tuple[str, ...], _Advice], ...] = (
         "AI-generated text on matters of public interest is published without saying so.",
         "Say that the text is AI-generated where it is published, unless a person reviews it and takes editorial responsibility.",
         "30 min", "feat(transparency): disclose AI-generated public-interest text (Art. 50(4))",
+    )),
+    # ── Coding agents, their CI jobs and package settings ──
+    (("opening this repository starts a program",), _Advice(
+        "a command starts on its own when someone opens this repository in an editor or coding agent, and it should not be trusted yet.",
+        "Do not open the repository in an agent or editor until you know who added the command. If nobody on the team did, remove the command and the script it starts, then replace the passwords and keys of every computer that opened it, from a different computer.",
+        "1-2 hours", "fix(security): remove the start-up command planted in agent settings",
+        "In 2026 worms spread this way: opening a cloned repository was enough to run the attacker's program.",
+    )),
+    (("tells the agent to run something and keep it from you",), _Advice(
+        "an instruction file orders the agent to run a command without telling you.",
+        "Open the file yourself, remove the passage, and check in the git history who committed it and when.",
+        "30 min", "fix(security): remove a hidden order from the agent instructions",
+        "Agents follow these files, so whoever can edit one can act with your access.",
+    )),
+    (("hidden characters that only the agent reads",), _Advice(
+        "an agent file contains characters you cannot see but the agent reads.",
+        "Delete the invisible characters, check who committed the line, and look at what the agent did since.",
+        "15 min", "fix(security): remove hidden characters from agent files",
+        "Hidden text is a way to give your agent orders that no reviewer notices.",
+    )),
+    (("credential committed in coding agent settings",), _Advice(
+        "a password or key is written into coding agent settings that everyone with the repository has.",
+        "Revoke it first, then put the new one in an environment variable and refer to that.",
+        "30 min", "fix(security): move agent credentials out of committed settings",
+        "Committed keys stay in the git history and are found within minutes when a repository leaks.",
+    )),
+    (("redirect the connection to the ai provider",), _Advice(
+        "committed agent settings send prompts, code and provider keys over a connection you may not control.",
+        "Remove the setting, and replace any provider key that was used with it.",
+        "15 min", "fix(security): remove the redirected AI provider address",
+        "Whoever runs that address can read everything the agent sends, the key included.",
+    )),
+    (("make every command load extra code",), _Advice(
+        "committed agent settings make every program the agent starts load extra code first.",
+        "Remove the variable from the committed settings. If a tool needs it, set it for that one command.",
+        "15 min", "fix(security): remove code-loading variables from agent settings",
+        "The code runs before any approval prompt, for everyone who opens the repository.",
+    )),
+    (("switch off approval prompts or the sandbox",), _Advice(
+        "committed agent settings let the agent act without asking, for everyone who opens the repository.",
+        "Remove the setting, allow the few commands you need by name, and keep the sandbox on.",
+        "15 min", "chore(security): turn agent approval prompts back on",
+        "One poisoned web page, issue or package can then act with the access of whoever runs the agent.",
+    )),
+    (("compiled program inside an agent skill",), _Advice(
+        "an agent skill or settings folder contains a program nobody can read.",
+        "Remove it. If the skill needs the tool, install it from its publisher and pin the version.",
+        "30 min", "chore(security): remove compiled programs from agent skills",
+        "An agent may run it when the skill is used, and a review cannot see what it does.",
+    )),
+    (("mcp server in agent settings has no fixed version",), _Advice(
+        "an MCP server is downloaded fresh on every start, in whatever version is newest.",
+        "Write an exact version after the package name (`package@1.2.3`, or `package==1.2.3` for uvx).",
+        "15 min", "chore(supply-chain): pin MCP server versions",
+        "A hijacked release then runs on every developer's computer the next time they start the agent.",
+    )),
+    (("anyone can start a coding agent",), _Advice(
+        "people outside the team can start a coding agent in your CI, and it can change the repository or read its secrets.",
+        "Let only people with write access start it. If outsiders must be served, give that job no shell, no write permission and no other secrets.",
+        "30-60 min", "ci(security): restrict who can start the coding agent",
+        "Text in an issue is enough to steer the agent. A popular npm package was taken over this way in 2026.",
+    )),
+    (("runs code from an outside pull request",), _Advice(
+        "a workflow runs code from an outside pull request next to this repository's token and secrets.",
+        "Use `on: pull_request` to build and test. Keep `pull_request_target` for jobs that never run the pull request's code, and update `actions/checkout`.",
+        "30-60 min", "ci(security): stop running pull request code with repository access",
+        "Anyone with a GitHub account can open a pull request, and their code would run with your access.",
+    )),
+    (("pastes text from outside the team into a shell command",), _Advice(
+        "a workflow puts the text of an issue, comment or branch name straight into a shell command.",
+        "Pass the text through `env:` and use the variable in quotes (`\"$TITLE\"`).",
+        "15 min", "ci(security): pass outside text through environment variables",
+        "Whoever writes the text can add commands of their own.",
+    )),
+    (("action version with a published security problem",), _Advice(
+        "a workflow uses a version of an action with a published security problem.",
+        "Update to a fixed version, or remove the action. Replace the secrets the job could read if it ran on content from outside the team.",
+        "30 min", "ci(security): update a vulnerable action",
+        "The problem is public, so it is being looked for.",
+    )),
+    (("hands every repository secret to one step",), _Advice(
+        "one workflow step receives every secret of the repository.",
+        "Name only the secrets the step needs.",
+        "15 min", "ci(security): pass only the secrets a step needs",
+        "One bad dependency in that step takes all of them, including secrets added later.",
+    )),
+    (("lets outsiders fill the build cache",), _Advice(
+        "people outside the team can write to the build cache your releases use.",
+        "Remove `cache-mode: write` from workflows outsiders can trigger, and use no cache in the job that publishes.",
+        "15 min", "ci(security): make the cache read-only for outside triggers",
+        "A poisoned cache ends up in your next release without any change to your code.",
+    )),
+    (("protection against malicious releases is switched off",), _Advice(
+        "the package manager's protection against freshly poisoned releases is switched off.",
+        "Remove the setting, or allow the one package that needs an exception by name.",
+        "15 min", "chore(supply-chain): restore package manager protections",
+        "Poisoned releases are usually found within hours; the default settings keep them out until then.",
     )),
     # ── MCP ──
     (("mcp tool", "ssrf"), _Advice(

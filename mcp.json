@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "antifragile-harness": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--system-certs",
+        "--python",
+        ">=3.14",
+        "--from",
+        "${PLUGIN_ROOT}",
+        "antifragile-scan-mcp"
+      ]
+    }
+  }
+}
