@@ -354,8 +354,17 @@ antifragile-scan --license                      # show the plan in effect
 ```
 
 In CI, set the key as the `ANTIFRAGILE_HARNESS_LICENSE` environment variable. A key is never read
-from a project file, so it cannot be committed by accident. Pro and Team keys are issued by the
-maintainer: open an issue titled `[license]` on this repository to ask for one.
+from a project file, so it cannot be committed by accident.
+
+| | Pro | Team |
+|---|---|---|
+| Paid monthly | €99 a month | €299 a month |
+| Paid yearly | €950 a year | €2,870 a year |
+
+A key covers one organisation and any number of repositories. Keys are issued by the
+maintainer: ask for one through the
+[contact form](https://antifragile-ai.net/contact?topic=Scanner%20licence). The prices are
+the ones published at [antifragile-ai.net/pricing](https://antifragile-ai.net/pricing).
 
 ## What the output means
 
