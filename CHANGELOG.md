@@ -5,6 +5,70 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added — is it safe to open this repository with a coding agent?
+
+In 2026 several worms spread through coding agents. They committed the same
+start-up command into the settings of four agents at once, wrote instruction
+files telling the agent to run a script without showing it, and started agents
+in CI from issues anyone could open. The new `coding_agent_security` analyzer
+(the 25th) checks for this in Claude Code, Gemini CLI, Antigravity, Codex,
+Cursor and Grok Build, GitHub Copilot and VS Code files.
+
+- **What opening a repository runs.** Hooks, folder-open tasks, dev container
+  and package scripts, MCP header helpers and skill commands that run a
+  downloaded, misplaced or unreadable program are fix-now items. Ordinary ones
+  are listed once for a look.
+- **What the agent is told.** Instructions to run something and keep it from
+  the user, and invisible characters in agent files. The report never repeats
+  the planted text, because agents read reports.
+- **What committed settings switch off.** Approval prompts and sandboxes per
+  agent (Codex rules, Grok permissions, VS Code auto-approve, Cursor allowlists
+  at lower severity because Cursor may not apply them yet), redirected provider
+  addresses, loader variables and committed keys. Settings an agent ignores at
+  project level, such as Gemini CLI's folder trust, are not reported.
+- **Agents in CI.** An agent anyone can start while it holds a shell, a write
+  token or secrets; outside pull request code run with secrets; issue text in
+  shell commands; action versions with a published security problem; all
+  secrets passed to one step; caches an outsider can write.
+- **Package settings.** Switched-off npm, pnpm, Yarn and Bun protections, and
+  a missing waiting period for new releases.
+- **MCP servers without a fixed version** in any agent's settings, when the
+  MCP analyzer does not already report them.
+- **Hostile files.** Every pattern has a bounded span. TOML with thousands of
+  dotted keys and YAML whose aliases expand far beyond any real configuration
+  are refused, so a planted file cannot stall a scan. Files that could not be
+  read or parsed are named. A part of the check that stops on a shape nobody
+  foresaw is named too, and the other parts still run. Text from a scanned file
+  appears only as a path or a short name without spaces.
+
+### Added — one report for any repository, from any agent
+
+- `antifragile-scan PATH --agent-security [--markdown]` checks one checkout or
+  every checkout under a folder and prints one page: fix now, next steps,
+  worth one look, not checked. It works for any product, AI or not, and has no
+  score.
+- The same report as the `/agent-security` command, the `check_agent_security`
+  MCP tool (14 tools now) and the `coding-agent-security` skill, with safe
+  defaults per agent and what to do after a hit.
+- Install manifests for Gemini CLI (`gemini-extension.json`), Antigravity
+  (`.antigravity-plugin/`, `mcp_config.json`), Codex and Copilot (Agent
+  Plugins `plugin.json` and `mcp.json`) and Cursor (`.cursor-plugin/`), all
+  starting the same engine. Not yet tried on every agent.
+- The root `plugin.json` is now that Agent Plugins manifest. It was a
+  hand-kept list of commands and skills that no agent read, and it sat where
+  Codex and Copilot look first. Claude Code still reads `.claude-plugin/`.
+- In the founder brief, critical and high items are fix-before-shipping and
+  medium ones are next steps. The benchmark corpus has six positives and five
+  decoys for the new checks.
+
+### Fixed
+
+- `mcp-unpinned-server` is no longer reported when every server in the file
+  starts from the repository itself (a plugin's own `uvx --from
+  ${PLUGIN_ROOT}`, or the team's own `node server.js`). A server started
+  through a shell or a container runner never counts as one.
 ## [0.20.0] - 2026-12-20
 
 ### Added — a GitHub Action

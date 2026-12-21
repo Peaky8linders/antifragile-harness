@@ -1,59 +1,21 @@
 {
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "antifragile-harness",
   "version": "0.20.0",
-  "description": "EU AI Act (Regulation 2024/1689) and Digital Omnibus (Regulation 2026/1744) compliance harness for Claude Code and MCP clients. 24 deterministic analyzers (including MCP toolchain & Claude Code security + AST-gated Art. 50), 60-second Founder/Startup quickstart (/ai-act-quickstart), diff-aware security review (/ai-act-security-review) interoperating with claude-security@claude-plugins-official, Claude Compliance API & SARIF 2.1.0, interactive visual context graph (/ai-act-graph), cryptographic release dossier (/ai-act-dossier), 12-framework projection (/ai-act-cross-framework including EN 18286:2026), and autonomous startup/regulatory remediation (/ai-act-scan-fix).",
-  "author": "Andrei Bacu (@Peaky8linders)",
-  "license": "Apache-2.0",
-  "homepage": "https://github.com/Peaky8linders/antifragile-harness",
-  "regulation": "EU Regulation 2024/1689 & Regulation 2026/1744",
-  "commands": [
-    "ai-act-quickstart",
-    "ai-act-scan",
-    "ai-act-security-review",
-    "ai-act-graph",
-    "ai-act-cross-framework",
-    "ai-act-dossier",
-    "ai-act-scan-fix",
-    "ai-act-article",
-    "ai-act-incidents",
-    "ai-act-ask",
-    "ai-act-settings",
-    "ai-act-feedback",
-    "cra-scan"
-  ],
-  "skills": [
-    "founder-startup-triage",
-    "claude-code-security-hardening",
-    "using-antifragile-harness",
-    "interpreting-findings",
-    "eu-ai-act-reference",
-    "eu-ai-act-article-5-prohibited",
-    "eu-ai-act-article-6-classification",
-    "eu-ai-act-article-50-transparency",
-    "eu-ai-act-fria-guide",
-    "eu-ai-act-operator-roles",
-    "eu-ai-act-gpai-classification",
-    "eu-ai-act-annex-iv-guide",
-    "eu-ai-act-timeline",
-    "eu-ai-act-penalties",
-    "eu-ai-act-incident-grounding"
-  ],
-  "hooks_templates": [
-    "hooks/sensitive-data-guard.json",
-    "hooks/sensitive_data_guard.py"
-  ],
-  "templates": [
-    "templates/security-scan-instructions.md",
-    "templates/false-positive-filter.md"
-  ],
-  "playbooks": [
-    "playbooks/ai-act-contract-positions.yaml"
-  ],
-  "requires": {
-    "uv": "https://docs.astral.sh/uv/"
+  "description": "Offline checks for code built with coding agents: whether a repository is safe to open with an agent (start-up commands, hidden instructions, switched-off approvals, CI agents strangers can start), and EU AI Act and AI-security evidence and gaps. Starts a local MCP server with uv (https://docs.astral.sh/uv/); nothing is uploaded.",
+  "author": {
+    "name": "Andrei Bacu",
+    "url": "https://github.com/Peaky8linders"
   },
-  "install": {
-    "claude-code": "/plugin marketplace add Peaky8linders/antifragile-harness, then /plugin install antifragile-harness@antifragile-harness",
-    "note": "The plugin starts its bundled engine with uvx (uv fetches Python and the dependencies on first start), so there is no separate engine install. There is no PyPI package; the pre-rename `eu-ai-act-scanner` name there is an unrelated third-party project."
-  }
+  "homepage": "https://github.com/Peaky8linders/antifragile-harness",
+  "repository": "https://github.com/Peaky8linders/antifragile-harness",
+  "license": "Apache-2.0",
+  "keywords": [
+    "security",
+    "coding-agents",
+    "supply-chain",
+    "mcp",
+    "eu-ai-act",
+    "compliance"
+  ]
 }

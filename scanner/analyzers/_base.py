@@ -22,6 +22,8 @@ from typing import Any, Literal
 import structlog
 from pydantic import BaseModel, Field, PrivateAttr
 
+from scanner.agent_files import CodingAgentFiles
+
 logger = structlog.get_logger(__name__)
 
 
@@ -94,6 +96,9 @@ class AnalyzerContext(BaseModel):
         default_factory=dict,
         description="Agent configuration files (.claude/*, etc.) → content",
     )
+    # Kept apart from ``agent_config_files``: those are read as evidence about
+    # Claude Code controls, these cover every agent and are checked for risk.
+    coding_agent_files: CodingAgentFiles = Field(default_factory=CodingAgentFiles)
     extracted_role: str | None = Field(
         default=None,
         description="Optional declared OperatorRole value, e.g. 'deployer'",

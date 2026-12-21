@@ -1,0 +1,22 @@
+{
+  "name": "antifragile-harness",
+  "displayName": "Antifragile Harness",
+  "version": "0.20.0",
+  "description": "Offline checks for code built with coding agents: whether a repository is safe to open with an agent (start-up commands, hidden instructions, switched-off approvals, CI agents strangers can start), and EU AI Act and AI-security evidence and gaps. Starts a local MCP server with uv (https://docs.astral.sh/uv/); nothing is uploaded.",
+  "category": "Developer Tools",
+  "keywords": [
+    "security",
+    "coding-agents",
+    "supply-chain",
+    "mcp",
+    "eu-ai-act",
+    "compliance"
+  ],
+  "author": {
+    "name": "Andrei Bacu",
+    "url": "https://github.com/Peaky8linders"
+  },
+  "homepage": "https://github.com/Peaky8linders/antifragile-harness",
+  "repository": "https://github.com/Peaky8linders/antifragile-harness",
+  "license": "Apache-2.0"
+}

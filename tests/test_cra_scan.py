@@ -412,7 +412,8 @@ def test_cra_scan_command_states_what_is_live_and_what_comes_later() -> None:
     assert "antifragile-scan" in text and "--cra" in text
     assert "11 September 2026" in text and "11 December 2027" in text
     assert "never" in text.lower() and "score" in text.lower()
-    assert "cra-scan" in json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["commands"]
+    # Claude Code loads commands from this folder; the root plugin.json is now the Agent Plugins manifest.
+    assert "cra-scan" in {p.stem for p in (REPO_ROOT / "commands").glob("*.md")}
 
 
 def test_readme_documents_the_cra_slice_with_both_dates() -> None:

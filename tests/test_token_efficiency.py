@@ -43,6 +43,7 @@ EXPECTED_TOOLS = {
     "get_article",
     "incidents",
     "agentic_taxonomy",
+    "check_agent_security",
 }
 
 
@@ -59,7 +60,8 @@ def test_mcp_registers_the_consolidated_tool_set() -> None:
 
 def test_tool_definitions_fit_a_small_budget() -> None:
     tools = _registered_tools()
-    assert _tok(tools) <= 2500, _tok(tools)  # was ~3,120 for 17 tools
+    # was ~3,120 for 17 tools; 2,481 for 13; the 14th (check_agent_security) adds ~150
+    assert _tok(tools) <= 2650, _tok(tools)
     for tool in tools:
         assert len(tool.get("description", "")) <= 520, tool["name"]
 

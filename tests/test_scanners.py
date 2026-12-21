@@ -47,7 +47,7 @@ def test_analyzer_registry_has_expected_analyzers():
     # model_typology, agent_inventory, privilege_minimization, runtime_drift,
     # regulatory_perimeter) + article_50_transparency (v0.8) + mcp_toolchain +
     # claude_code_security
-    assert len(ANALYZER_REGISTRY) == 24
+    assert len(ANALYZER_REGISTRY) == 25
 
 
 def test_every_analyzer_is_callable():
@@ -60,7 +60,7 @@ def test_every_analyzer_is_callable():
 def test_analyzers_tolerate_empty_project():
     ctx = AnalyzerContext(files={}, file_list=[], binary_files={}, languages={})
     results = run_all_analyzers(ctx)
-    assert len(results) == 24
+    assert len(results) == 25
     for r in results:
         assert 0.0 <= r.score <= 100.0
 

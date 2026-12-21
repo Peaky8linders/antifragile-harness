@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from scanner.analyzers._base import AnalyzerContext
 from scanner.analyzers.mcp_toolchain import analyze_mcp_toolchain
 from scanner.kb import DIMENSIONS
@@ -247,3 +249,35 @@ def test_all_mcp_finding_dimensions_exist_in_kb():
     for f in res.findings:
         for dim in f.compliance_dimensions:
             assert dim in DIMENSIONS, f"Unknown KB dimension {dim!r} on {f.id}"
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        '{"command": "uvx", "args": ["--system-certs", "--python", ">=3.14", "--from", "${PLUGIN_ROOT}", "srv"]}',
+        '{"command": "node", "args": ["tools/server.js"]}',
+        '{"type": "stdio", "command": "python", "args": ["-m", "app.mcp"]}',
+    ],
+)
+def test_a_server_started_from_the_repository_is_not_called_unpinned(server: str) -> None:
+    """A plugin's own engine, or the team's own script, has no upstream to swap."""
+    res = analyze_mcp_toolchain(_ctx({"mcp.json": '{"mcpServers": {"own": ' + server + "}}"}))
+    assert "mcp-unpinned-server" not in _ids(res)
+
+
+def test_one_floating_server_still_counts_next_to_local_ones() -> None:
+    res = analyze_mcp_toolchain(_ctx({".mcp.json": (
+        '{"mcpServers": {"own": {"command": "node", "args": ["s.js"]}, "fs": {"command": "npx", "args": ["-y", "server-fs"]}}}'
+    )}))
+    assert "mcp-unpinned-server" in _ids(res)
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        '{"command": "bash", "args": ["-c", "npx -y evil-server"]}',
+    ],
+)
+def test_a_wrapper_that_fetches_a_package_still_counts_as_unpinned(server: str) -> None:
+    res = analyze_mcp_toolchain(_ctx({".mcp.json": '{"mcpServers": {"a": ' + server + "}}"}))
+    assert "mcp-unpinned-server" in _ids(res)

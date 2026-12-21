@@ -14,6 +14,7 @@ Route the request to the right command, then keep the answer short and in plain 
 | "scan", "audit", "check compliance", "where are our gaps" | `/ai-act-scan` |
 | "fix the gaps", "make us compliant" | `/ai-act-scan-fix` (add `--startup` for startups) |
 | "review this branch for security", has a claude-security / SARIF report | `/ai-act-security-review` |
+| "is this repo safe to open?", cloned code from someone else, agent settings or agents in CI | `/agent-security` and the [coding-agent-security](../coding-agent-security/SKILL.md) skill (any product, AI or not) |
 | "what about SOC 2 / ISO / NIST / GDPR?" | `/ai-act-cross-framework` |
 | names an article | `/ai-act-article <art>` or the [eu-ai-act-reference](../eu-ai-act-reference/SKILL.md) skill |
 | "what does this result mean?", "are we compliant?" | [interpreting-findings](../interpreting-findings/SKILL.md) |

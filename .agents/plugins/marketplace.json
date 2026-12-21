@@ -1,0 +1,20 @@
+{
+  "name": "antifragile-harness",
+  "interface": {
+    "displayName": "Antifragile Harness"
+  },
+  "plugins": [
+    {
+      "name": "antifragile-harness",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

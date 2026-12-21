@@ -33,7 +33,9 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 
 The first start after installing takes a little longer while uv fetches the engine's dependencies (and Python 3.14 or newer, if you don't have it); after that it runs offline.
 
-Using Cursor, Claude Desktop or another MCP client? See [MCP server for other clients](#mcp-server-for-other-clients).
+Using Gemini CLI, Antigravity, Codex, Copilot or Cursor? See [other coding agents](#gemini-cli-antigravity-codex-copilot-and-cursor). Claude Desktop or another MCP client? See [MCP server for other clients](#mcp-server-for-other-clients).
+
+Cloned a repository you did not write? Run `/agent-security` before you open it with an agent: it checks for the start-up commands and hidden instructions the 2026 worms planted, for any product, AI or not.
 
 ### What you get back
 
@@ -68,9 +70,9 @@ Here is the brief for a small demo support chatbot (an OpenAI-backed FastAPI end
 ## Under the hood
 
 **One repo, three ways to run it:**
-1. A **Claude Code plugin** — **13 slash commands** (`/ai-act-quickstart`, `/ai-act-scan`, `/ai-act-security-review`, `/ai-act-scan-fix`, `/ai-act-article`, `/ai-act-incidents`, `/ai-act-ask`, `/ai-act-graph`, `/ai-act-cross-framework`, `/ai-act-dossier`, `/ai-act-settings`, `/ai-act-feedback`, `/cra-scan`) backed by **15 article-grounded skills**. Semantic depth comes from **your own Claude Code session** — your existing subscription, no API key, no wrapper.
-2. A **Python library & CLI** (`from scanner import scan_project` / `antifragile-scan`) — **24 deterministic analyzers** (including `mcp_toolchain`, `claude_code_security`, and AST-gated Art. 50 transparency), operator-role inference, incident grounding, offline SARIF 2.1.0, local baselines, autonomous startup/regulatory fix loop, deterministic precision/recall/F1 meta-benchmark, and a **versioned 12-framework projection** (including OJ-cited **EN 18286:2026** CEN/CENELEC JTC 21 QMS).
-3. An **MCP server** (`antifragile-scan-mcp`) — **13 hardened MCP tools** over stdio (or behind your own authenticated Streamable HTTP proxy), with validated paths, symlink/traversal guards, `openWorldHint=False`, destructive-action annotations, and stdout hygiene.
+1. A **Claude Code plugin** — **14 slash commands** (`/ai-act-quickstart`, `/ai-act-scan`, `/ai-act-security-review`, `/ai-act-scan-fix`, `/ai-act-article`, `/ai-act-incidents`, `/ai-act-ask`, `/ai-act-graph`, `/ai-act-cross-framework`, `/ai-act-dossier`, `/ai-act-settings`, `/ai-act-feedback`, `/cra-scan`, `/agent-security`) backed by **16 skills**. Semantic depth comes from **your own Claude Code session** — your existing subscription, no API key, no wrapper.
+2. A **Python library & CLI** (`from scanner import scan_project` / `antifragile-scan`) — **25 deterministic analyzers** (including `mcp_toolchain`, `claude_code_security`, and AST-gated Art. 50 transparency), operator-role inference, incident grounding, offline SARIF 2.1.0, local baselines, autonomous startup/regulatory fix loop, deterministic precision/recall/F1 meta-benchmark, and a **versioned 12-framework projection** (including OJ-cited **EN 18286:2026** CEN/CENELEC JTC 21 QMS).
+3. An **MCP server** (`antifragile-scan-mcp`) — **14 hardened MCP tools** over stdio (or behind your own authenticated Streamable HTTP proxy), with validated paths, symlink/traversal guards, `openWorldHint=False`, destructive-action annotations, and stdout hygiene.
 
 Every finding is **grounded twice**: in the regulation text (article + paragraph citations, EUR-Lex verbatim) and in **real-world incidents** — a vendored, reviewed-tier subset of the open [GenAI & Agentic AI Security Incidents dataset](https://huggingface.co/datasets/emmanuelgjr/genai-incidents) (CC-BY-4.0, mapped to OWASP LLM Top 10 2025, OWASP Agentic Top 10, NIST AI RMF, MITRE ATLAS). A gap stops being "you have no prompt-injection defence" and becomes "…and here are the documented incidents where exactly that gap was exploited, with the published mitigations."
 
@@ -146,11 +148,11 @@ Or the one-line Claude Code versions:
 
 ## What the scanner looks at
 
-**24 analyzers**, all deterministic static analysis:
+**25 analyzers**, all deterministic static analysis:
 
 - **Baseline (14):** AI frameworks · data pipeline · human oversight (Art. 14) · security controls (with line numbers) · fairness testing · test suite · logging/monitoring (Art. 12) · documentation · configuration · agent cascade · adversarial robustness (Art. 15) · Terraform · CloudFormation/K8s (with test-fixture exclusion) · CI/Dockerfile.
 - **Agent-aware (7)** — grounded in Nannini et al. (2026), *AI Agents under EU Law*: agent inventory · privilege minimization · runtime drift (Art. 3(23)) · regulatory perimeter (GDPR/Data Act/CRA/MDR/NIS2 adjacency) · lethal-trifecta (AEPD rule-of-2) · model typology · cloud deployment.
-- **Agentic Supply Chain & Claude Code DevSecOps (2):** **`mcp_toolchain`** (MCP tool poisoning, SSRF, unpinned `npx -y`/`uvx`, hardcoded `.mcp.json` secrets, unauthenticated remote servers) · **`claude_code_security`** (`.claude/settings.json` least-privilege permissions, `enableAllProjectMcpServers`, unsafe hooks, `claude-security@claude-plugins-official` & PR review workflows).
+- **Agentic Supply Chain & Claude Code DevSecOps (3):** **`coding_agent_security`** (start-up commands, hidden instructions, switched-off approvals, CI agents strangers can start, package settings, for every coding agent) · **`mcp_toolchain`** (MCP tool poisoning, SSRF, unpinned `npx -y`/`uvx`, hardcoded `.mcp.json` secrets, unauthenticated remote servers) · **`claude_code_security`** (`.claude/settings.json` least-privilege permissions, `enableAllProjectMcpServers`, unsafe hooks, `claude-security@claude-plugins-official` & PR review workflows).
 - **Transparency (1):** **AST-gated Article 50** — chatbot disclosure (50(1)), executable synthetic-content C2PA/watermark marking (50(2), immune to disabled literals and roadmap comments), emotion/biometric notice (50(3)), deep-fake labelling (50(4)). In force since 2 August 2026.
 
 Findings aggregate into **23 compliance dimensions** (`scanner/kb.py`), auto-tagged with compound-risk axis and operator roles. Run `antifragile-scan --benchmark` to verify analyzer precision/recall/F1 deterministically offline.
@@ -170,8 +172,8 @@ The scanner never calls an LLM headlessly. When you want more than deterministic
 
 ## Install
 
-**Claude Code plugin (`antifragile-harness`)**: the 13 commands, 15 article-grounded skills and the
-13-tool MCP server. It needs [uv](https://docs.astral.sh/uv/) on your `PATH`, which it uses to
+**Claude Code plugin (`antifragile-harness`)**: the 14 commands, 16 skills and the
+14-tool MCP server. It needs [uv](https://docs.astral.sh/uv/) on your `PATH`, which it uses to
 start the engine bundled in its own files, so there is no separate engine install. Install uv
 once, unless `uv --version` already works:
 
@@ -218,8 +220,26 @@ connect".** The usual causes:
   dependencies. Reconnect from `/mcp`. On a slow connection, set the `MCP_TIMEOUT`
   environment variable to `120000` (milliseconds) before starting Claude Code.
 
-The slash commands still load without the server, but Claude cannot call the 13 scanner tools
+The slash commands still load without the server, but Claude cannot call the 14 scanner tools
 until `/mcp` shows it connected.
+
+### Gemini CLI, Antigravity, Codex, Copilot and Cursor
+
+The same repository carries a manifest for each of these agents. All of them get the 16 skills
+and the MCP server; the slash commands are Claude Code's. Each needs uv, as above.
+
+```bash
+gemini extensions install https://github.com/Peaky8linders/antifragile-harness   # Gemini CLI
+agy plugin install https://github.com/Peaky8linders/antifragile-harness           # Antigravity
+codex plugin marketplace add Peaky8linders/antifragile-harness                     # Codex, then install it from the plugin list
+copilot plugin marketplace add Peaky8linders/antifragile-harness                   # GitHub Copilot CLI
+```
+
+In VS Code, run **Chat: Install Plugin from Source** with the repository URL. Cursor and Grok Build
+have no install-from-GitHub command for individuals: copy the repository to
+`~/.cursor/plugins/local/antifragile-harness`, or ask the admin of a team marketplace to import it.
+These manifests follow each vendor's documentation as of December 2026 and have not yet been
+tried on every agent; if one fails to load, please open an issue.
 
 ### MCP server for other clients
 
@@ -243,7 +263,7 @@ Working on the engine itself? See [CONTRIBUTING.md](CONTRIBUTING.md). With its d
 install active, this repository's own [`.mcp.json`](.mcp.json) runs `antifragile-scan-mcp` from
 your environment.
 
-**13 MCP Tools:** `founder_triage` (start here), `scan_project`, `project_cross_framework`, `ingest_security_reports` (Claude Code Security, SARIF, Claude Compliance API), `remediation_loop`, `export_sarif`, `generate_dossier`, `generate_visual_graph`, `regulatory_applicability`, `get_article`, `list_dimensions`, `incidents`, `agentic_taxonomy`. Responses are **concise by default** (scores, top gaps with file:line, a plain-English brief); pass `response_format="detailed"` for full data, and page large scans with `area`, `limit` and `offset`.
+**14 MCP Tools:** `founder_triage` (start here), `scan_project`, `project_cross_framework`, `ingest_security_reports` (Claude Code Security, SARIF, Claude Compliance API), `remediation_loop`, `export_sarif`, `generate_dossier`, `generate_visual_graph`, `regulatory_applicability`, `get_article`, `list_dimensions`, `incidents`, `agentic_taxonomy`, `check_agent_security` (is it safe to open a repository with a coding agent; any product). Responses are **concise by default** (scores, top gaps with file:line, a plain-English brief); pass `response_format="detailed"` for full data, and page large scans with `area`, `limit` and `offset`.
 
 `scan_project` also returns `agentic_recommendations`: the compound-risk taxonomy mitigations and evidence for the agentic risk axes the scan detected, each tagged `act_required` (with the EU AI Act provision) or `paper_suggested` (with the paper line). `agentic_taxonomy` browses that catalogue directly, optionally filtered to one risk axis.
 
@@ -291,7 +311,7 @@ Pin the action to a release tag or a commit in your own pipeline. Inputs: `path`
 
 ## Plans
 
-Scanning, the founder brief, every report and all 13 MCP tools are free and open source. Three
+Scanning, the founder brief, every report and all 14 MCP tools are free and open source. Three
 plans differ only in what the **fix actions** do for you:
 
 | | Free | Pro | Team |
@@ -352,6 +372,19 @@ maintainer: open an issue titled `[license]` on this repository to ask for one.
 - **An Art. 14 clock.** `antifragile-scan --cra-clock 2026-11-03T09:30:00+01:00 --cra-event actively_exploited_vulnerability --markdown` prints the 24-hour and 72-hour deadlines and the final-report rule; add `--cra-measure-available-at TIME` or, for `--cra-event severe_incident`, `--cra-notification-submitted-at TIME` to date the final report. It only calculates. It does not file a notification or record that one was made.
 
 **What it does not do yet:** security-update and support-period checks, the Annex VII documentation pack, drafting a notification for the reporting platform, a CRA report or dossier, and a crosswalk to other frameworks. It never says a product is compliant or certified, and the scope step is a repository heuristic: whether the CRA applies to you also depends on facts a repository cannot show (Art. 2, Art. 3(22)). Use it with counsel.
+
+## Is it safe to open this repository with a coding agent?
+
+`/agent-security` (MCP: `check_agent_security`; CLI: `antifragile-scan ~/code --agent-security --markdown`) checks one checkout, or every git checkout directly under a folder, for what opening it with a coding agent could run. It works for any product, with or without AI, and is separate from the EU AI Act scan: it has no score and changes none of its results.
+
+In 2026 several worms spread through coding agents by committing the same start-up command into the settings of four agents at once, so that opening a cloned repository ran the attacker's program. The check reads the files Claude Code, Gemini CLI, Antigravity, Codex, Cursor and Grok Build, GitHub Copilot and VS Code act on: agent folders (`.claude/`, `.gemini/`, `.agents/`, `.codex/`, `.cursor/`, `.grok/`, `.vscode/`), instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, rules, skills), MCP configuration, `.github/workflows` and package manager settings.
+
+- **Fix now:** a hook, folder-open task or setup command that runs a downloaded, misplaced or unreadable program; an instruction to run something and keep it from the user; invisible characters in agent files; committed settings that switch off approval prompts, redirect the connection to the AI provider or load extra code into every command; committed keys; a CI agent anyone can start while it holds a shell, a write token or other secrets; a workflow that runs code from an outside pull request or pastes issue text into a shell command; action versions with a published security problem.
+- **Next steps:** MCP servers without a fixed version, programs bundled inside a skill folder, switched-off package manager protections, third-party actions pinned by tag next to secrets, lock files without a waiting period for new releases.
+- **Worth one look:** ordinary start-up commands, other AI gateways, and files the check could not read.
+- **Not checked, on every run:** other branches, settings in your home folder, settings on the code host, what a remote MCP server does today, and the product's own code.
+
+It reads files only. It starts nothing it reads, and names any file it could not read. Text from a scanned file appears in the report only as a file path or a short name without spaces, so a planted sentence is never read back to the agent reading the report. Settings a repository cannot change for you (Gemini CLI's folder trust, for example) are not reported. The `coding-agent-security` skill has safe defaults per agent and what to do after a hit.
 
 ## Review coverage across repositories
 
