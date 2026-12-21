@@ -1,6 +1,6 @@
 {
   "name": "antifragile-harness",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "Offline checks for code built with coding agents: whether a repository is safe to open with an agent (start-up commands, hidden instructions, switched-off approvals, CI agents strangers can start), and EU AI Act and AI-security evidence and gaps. Starts a local MCP server with uv (https://docs.astral.sh/uv/); nothing is uploaded.",
   "mcpServers": {
     "antifragile-harness": {

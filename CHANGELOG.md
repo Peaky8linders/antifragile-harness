@@ -69,6 +69,23 @@ Cursor and Grok Build, GitHub Copilot and VS Code files.
   starts from the repository itself (a plugin's own `uvx --from
   ${PLUGIN_ROOT}`, or the team's own `node server.js`). A server started
   through a shell or a container runner never counts as one.
+## [0.20.0] - 2026-12-20
+
+### Added — a GitHub Action
+
+`uses: Peaky8linders/antifragile-harness@<tag or commit>` scans the checked-out
+repository in CI, writes the result to the job summary and produces a SARIF
+2.1.0 file that the caller can upload to code scanning. Outputs: `sarif-file`
+and `report-file`, the Markdown that went to the summary.
+
+- Inputs: `path`, `report` (`founder` or `full`), `sarif-file` and
+  `review-coverage`, which adds agent review and threat model coverage for the
+  repository. With a shallow checkout it says so instead of reporting dates it
+  cannot know.
+- It reports only. Failing a build on findings stays with `--gate`.
+- Caller values reach the script as environment variables, and the one action
+  it calls is pinned to a commit.
+- CI runs the action from the checkout on Linux, macOS and Windows.
 
 ## [0.19.0] - 2026-12-20
 

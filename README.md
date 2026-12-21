@@ -106,9 +106,9 @@ The EU AI Act applies in waves. The **Digital Omnibus (Regulation 2026/1744, in 
 | GPAI model obligations | Art. 53 / 55 | 2 Aug 2025 | ✅ in force |
 | **Transparency** | Art. 50 | 2 Aug 2026 | ✅ in force |
 | New prohibitions (NCII/CSAM) | Art. 5(1)(ba)/(bb) | 2 Dec 2026 | ✅ in force |
-| High-risk (Annex III) | Art. 9-15 / 17 / 27 | 2 Dec 2027 | ⏳ T-353 days |
+| High-risk (Annex III) | Art. 9-15 / 17 / 27 | 2 Dec 2027 | ⏳ T-346 days |
 
-_Countdown generated 2026-12-14 by `scripts/update_readme_countdown.py` (refreshed weekly in CI). The Digital Omnibus deferred high-risk to Dec 2027 but left Article 50 at 2 Aug 2026._
+_Countdown generated 2026-12-21 by `scripts/update_readme_countdown.py` (refreshed weekly in CI). The Digital Omnibus deferred high-risk to Dec 2027 but left Article 50 at 2 Aug 2026._
 <!-- countdown-table:end -->
 
 **Run this to see where you stand:**
@@ -288,6 +288,26 @@ fix = run_fix_loop("./my-app", apply=False, profile="startup")  # dry-run plan; 
 **CLI:** `antifragile-scan ./my-app --founder` · `--markdown` · `--article art50` · `--cross-framework` · `--sarif [FILE]` · `--ingest-sarif FILE` · `--ingest-compliance-api FILE` · `--ingest-claude-security FILE` · `--save-baseline [FILE]` · `--diff-baseline [FILE]` · `--fix [--startup] [--apply]` · `--benchmark` · `--incidents art15` · `--ask "…"` · `--dossier` · `--graph` · `--settings` / `--set mode=assisted` · `--cra` · `--cra-clock TIME --cra-event EVENT` · `--review-coverage` · `--license` / `--activate KEY` · `--gate [ship-now|new-gaps]`
 
 ---
+
+## In CI
+
+The repository is also a GitHub Action. It scans the checked-out code, writes the result to the job summary and produces a SARIF 2.1.0 file. It reports only and never fails the build on findings.
+
+```yaml
+permissions:
+  contents: read
+  security-events: write   # only for the upload step
+
+steps:
+  - uses: actions/checkout@v4
+  - id: scan
+    uses: Peaky8linders/antifragile-harness@v0.20.0
+  - uses: github/codeql-action/upload-sarif@v3
+    with:
+      sarif_file: ${{ steps.scan.outputs.sarif-file }}
+```
+
+Pin the action to a release tag or a commit in your own pipeline. Inputs: `path` (default `.`), `report` (`founder` for the short brief, `full` for scores per area), `sarif-file`, and `review-coverage` (`"true"` adds [review coverage](#review-coverage-across-repositories) for this repository; it needs `fetch-depth: 0` on `actions/checkout` because it reads commit dates). The upload step is optional: leave it out and the SARIF file stays in the workspace.
 
 ## Plans
 
