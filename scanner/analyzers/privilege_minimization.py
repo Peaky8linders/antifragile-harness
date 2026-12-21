@@ -119,7 +119,17 @@ _OAUTH_SCOPE_PATTERNS: list[tuple[str, str, str]] = [
     (r"https?://www\.googleapis\.com/auth/gmail\.send", r"\.send_message\(|sendgrid", "gmail.send"),
     (r"https?://www\.googleapis\.com/auth/gmail\.modify", r"\.batchModify\(|\.modify\(", "gmail.modify"),
     (r"https?://www\.googleapis\.com/auth/calendar(\b|\.events)", r"events\(\)\.insert\(|events\(\)\.delete\(", "calendar"),
-    (r"\brepo\b\s*[\"']\s*,", r"\.create_pull\(|\.merge_pull\(|\.delete_repo\(", "github repo write"),
+    # `repo` among the values right after a scope key (`SCOPES = ["read:user", "repo"`,
+    # `&scope=repo`), or alone on its line inside a list spread over lines. Page
+    # copy ("Paste your repo",), prose about scopes, a dict lookup (m["repo"]), a
+    # --repo flag and the read-only `repo:status` are not. The bracket in s[c]ope
+    # keeps this line from matching itself.
+    (
+        r"s[c]opes?[\"']?\s*[:=]\s*[\[(]?\s*(?:[\"']?[\w:./-]{0,40}[\"']?\s*(?:[,\s+]|%20)\s*){0,6}?"
+        r"[\"']?repo\b(?![:-])|^\s*[\"']repo[\"']\s*,?\s*$",
+        r"\.create_pull\(|\.merge_pull\(|\.delete_repo\(",
+        "github repo write",
+    ),
 ]
 
 

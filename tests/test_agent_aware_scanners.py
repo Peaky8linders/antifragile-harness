@@ -7,6 +7,8 @@ emergent, attribution, temporal) defined in §10.4 of the working paper.
 
 from __future__ import annotations
 
+import pytest
+
 from scanner.analyzers import AnalyzerContext
 
 
@@ -168,6 +170,62 @@ def test_privilege_minimization_flags_oauth_overgrant():
     result = analyze_privilege_minimization(ctx)
     ids = {f.id for f in result.findings}
     assert any(i.startswith("pm-overgrant-gmail-send") for i in ids)
+
+
+def test_the_word_repo_in_page_copy_is_not_an_oauth_scope():
+    """A landing page saying "Paste your repo" was reported as a GitHub write scope."""
+    from scanner.analyzers.privilege_minimization import analyze_privilege_minimization
+    ctx = _ctx({"src/landing.tsx": 'const steps = [{\n  title: "Paste your repo",\n  body: "We scan it",\n}];\n'})
+    ids = {f.id for f in analyze_privilege_minimization(ctx).findings}
+    assert not any(i.startswith("pm-overgrant-github") for i in ids)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'export const SCOPES = ["repo", "read:user"];\n',
+        'REQUIRED = {"required_scopes": ["repo", "contents:read"]}\n',
+        'SCOPES = [\n    "read:user",\n    "repo",\n]\n',
+        'AUTHORIZE = "https://github.com/login/oauth/authorize?client_id=x&scope=repo%20user"\n',
+        'oauth.authorize(scopes: ["read:user", "repo"])\n',
+        "SCOPE = 'read:user repo'\n",
+    ],
+)
+def test_a_requested_github_repo_scope_is_still_checked(source):
+    from scanner.analyzers.privilege_minimization import analyze_privilege_minimization
+    findings = [f for f in analyze_privilege_minimization(_ctx({"src/auth.ts": source})).findings
+                if f.id.startswith("pm-overgrant-github")]
+    assert len(findings) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'return m["owner"], m["repo"], m["ref"], m["path"]\n',
+        'p.add_argument("--repo", required=True)\n',
+        "tokens = ['$repo',  'other']\n",
+        'RISKS = ["weak scope enforcement for repo modification, system control"]\n',
+        'SCOPES = ["repo:status", "read:user"]\n',
+        '"data-access": ["db", "database", "repo", "repository"],\n',
+    ],
+)
+def test_a_repo_string_that_is_not_a_scope_is_left_alone(source):
+    from scanner.analyzers.privilege_minimization import analyze_privilege_minimization
+    ids = {f.id for f in analyze_privilege_minimization(_ctx({"src/client.py": source})).findings}
+    assert not any(i.startswith("pm-overgrant-github") for i in ids)
+
+
+def test_print_in_a_ci_workflow_script_is_not_bare_logging():
+    """CI prints to its own log; the finding pointed at a workflow file and advised a logger."""
+    from scanner.analyzers.logging_monitoring import analyze_logging_monitoring
+    workflow = (
+        "jobs:\n  check:\n    steps:\n      - run: |\n          python - <<'PY'\n"
+        "          print('No inbox found')\n          PY\n"
+    )
+    ids = {f.id for f in analyze_logging_monitoring(_ctx({".github/workflows/ingest.yml": workflow})).findings}
+    assert "log-print-instead" not in ids
+    ids = {f.id for f in analyze_logging_monitoring(_ctx({"app/main.py": "print('started')\n"})).findings}
+    assert "log-print-instead" in ids
 
 
 def test_privilege_minimization_recognises_permission_registry():

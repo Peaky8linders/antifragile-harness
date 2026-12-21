@@ -31,7 +31,7 @@ from scanner.analyzers.coding_agent_security import analyze_coding_agent_securit
 from scanner.analyzers.mcp_toolchain import _is_mcp_config, analyze_mcp_toolchain
 
 DISCLAIMER = (
-    "Read from the files in each folder; nothing is started and nothing is sent anywhere. "
+    "Read from files only; nothing is started and nothing is sent anywhere. "
     "An empty list means none of these checks matched. It does not mean the repository is safe."
 )
 NOT_CHECKED = [
@@ -48,6 +48,8 @@ _CONFIGURATION_IDS = frozenset({
     "mcp-hardcoded-env-secret", "mcp-unpinned-server",
 })
 _FIX_NOW_IDS = _CONFIGURATION_IDS - {"mcp-unpinned-server"}
+# Titles written for an auditor, as a founder would say them.
+_PLAIN_TITLES = {"mcp-unpinned-server": "MCP server in agent settings has no fixed version"}
 _LOOK_ONCE_IDS = frozenset({"cas-autorun-listed", "cas-endpoint-confirm", "cas-not-checked", "cas-check-stopped"})
 
 # (label, folders and file names that show the agent is used here)
@@ -143,7 +145,7 @@ def _item(finding: Finding) -> AgentSecurityItem:
         text = f"{advice.problem[:1].upper()}{advice.problem[1:]} {advice.fix}"
     return AgentSecurityItem(
         id=finding.id,
-        title=finding.title,
+        title=_PLAIN_TITLES.get(finding.id, finding.title),
         file_path=finding.file_path,
         line=finding.line_number,
         what_to_do=text,
@@ -207,60 +209,135 @@ def agent_security(root: Path | str, *, now: datetime | None = None) -> AgentSec
 # ─── Text ───────────────────────────────────────────────────────────────
 
 
-def _grouped(repositories: list[RepositoryAgentSecurity], field: str) -> list[tuple[AgentSecurityItem, list[str]]]:
-    """Each item once with the repositories it applies to, most widespread first.
+def _sentences(text: str) -> list[str]:
+    """Plain sentences, never split inside `code`."""
+    out: list[str] = []
+    start, code = 0, False
+    for index, char in enumerate(text):
+        if char == "`":
+            code = not code
+        elif char in ".!?" and not code and text[index + 1:index + 2] == " ":
+            following = text[index + 2:index + 3]
+            if following.isupper() or following == "`":
+                out.append(text[start:index + 1].strip())
+                start = index + 2
+    if text[start:].strip():
+        out.append(text[start:].strip())
+    return out
 
-    Texts that name a repository's own files differ, so those stay separate.
+
+def _where(places: list[str]) -> str:
+    return f" In {', '.join(f'`{p}`' for p in places)}." if places else ""
+
+
+def _grouped(report: AgentSecurityReport, field: str) -> list[str]:
+    """Each kind of item once, most widespread first.
+
+    The sentences every occurrence shares are written once. Those that differ
+    (which package manager, which actions) follow, each with where it applies.
+    One repository is told files; a folder of them is told repositories.
     """
-    groups: dict[tuple[str, str], tuple[AgentSecurityItem, list[str]]] = {}
-    for repo in repositories:
+    single = len(report.repositories) == 1
+    kinds: dict[str, list[tuple[AgentSecurityItem, str]]] = {}
+    for repo in report.repositories:
         for item in getattr(repo, field):
-            names = groups.setdefault((item.id, item.what_to_do), (item, []))[1]
-            if repo.name not in names:
-                names.append(repo.name)
-    return sorted(groups.values(), key=lambda group: (-len(group[1]), group[0].id))
+            kinds.setdefault(item.id, []).append((item, item.place if single else repo.name))
+    blocks: list[tuple[int, str, list[str]]] = []
+    for kind, found in kinds.items():
+        places = list(dict.fromkeys(place for _, place in found if place))
+        texts = list(dict.fromkeys(item.what_to_do for item, _ in found))
+        title = found[0][0].title
+        if len(texts) == 1:
+            blocks.append((len(places), kind, [f"- **{title}.** {texts[0]}{_where(places)}"]))
+            continue
+        split = [_sentences(text) for text in texts]
+        shared = [s for s in split[0] if all(s in other for other in split[1:])]
+        specific: dict[str, list[str]] = {}
+        for item, place in found:
+            for sentence in _sentences(item.what_to_do):
+                if sentence not in shared:
+                    names = specific.setdefault(sentence, [])
+                    if place and place not in names:
+                        names.append(place)
+        lines = [f"- **{title}.** {' '.join(shared)}".rstrip()]
+        lines += [f"  - {sentence}{_where(names)}" for sentence, names in specific.items()]
+        blocks.append((len(places), kind, lines))
+    blocks.sort(key=lambda block: (-block[0], block[1]))
+    return [line for _, _, lines in blocks for line in lines]
+
+
+def _names(repositories: list[RepositoryAgentSecurity]) -> str:
+    return ", ".join(f"`{r.name}`" for r in repositories)
 
 
 def format_agent_security(report: AgentSecurityReport) -> str:
     """Markdown: what to fix before opening or shipping, then next steps shared by repositories."""
     total = len(report.repositories)
-    noun = "repository" if total == 1 else "repositories"
-    day = datetime.fromisoformat(report.measured_at)
-    lines = [
-        "# Coding agent security check",
-        "",
-        f"Checked on {day.day} {day:%B %Y}: {total} {noun} under `{report.root_name}`.",
-        "",
-        f"**Something to fix now in {report.needing_a_fix} of {total} {noun}**",
-        "",
-        report.disclaimer,
-        "",
-    ]
-    if total > 1:
-        ordered = sorted(report.repositories, key=lambda r: (-len(r.fix_now), r.name.lower()))
-        lines += ["| Repository | Fix now | Next steps | Agent files read |", "|---|---|---|---|"]
-        lines += [f"| `{r.name}` | {len(r.fix_now)} | {len(r.next_steps)} | {r.files_read} |" for r in ordered]
-    else:
-        for repo in report.repositories:
-            used = f", with settings for {', '.join(repo.agents)}" if repo.agents else ""
-            lines.append(f"Agent files read: {repo.files_read}{used}.")
-
-    lines += ["", "## Fix now", ""]
+    measured = datetime.fromisoformat(report.measured_at)
+    day = f"{measured.day} {measured:%B %Y}"
     urgent = [(repo, item) for repo in report.repositories for item in repo.fix_now]
-    if not urgent:
-        lines.append("Nothing matched.")
+    lines = ["# Coding agent security check", ""]
+    if total == 1:
+        (repo,) = report.repositories
+        lines += [f"Checked `{repo.name}` on {day}.", ""]
+        if not repo.files_read and not (repo.fix_now or repo.next_steps or repo.look_once):
+            lines += [
+                f"**No coding agent files, CI workflows or package settings were found in `{repo.name}`, so there "
+                "was nothing to check.** If this is not the repository's top folder, run the check there.",
+                "",
+                "## Not checked",
+                "",
+                *(f"- {item}" for item in report.not_checked),
+            ]
+            return "\n".join(lines)
+        count = len(urgent)
+        lines.append(f"**{count} thing{'s' if count > 1 else ''} to fix now.**" if count else "**Nothing to fix now.**")
+        used = f", with settings for {', '.join(repo.agents)}" if repo.agents else ""
+        lines += ["", report.disclaimer, "", f"Agent files read: {repo.files_read}{used}."]
+    else:
+        needing = report.needing_a_fix
+        lines += [
+            f"Checked {total} repositories under `{report.root_name}` on {day}.",
+            "",
+            f"**Something to fix now in {needing} of {total} repositories.**"
+            if needing else f"**Nothing to fix now in any of the {total} repositories.**",
+            "",
+            report.disclaimer,
+            "",
+        ]
+        busy = sorted(
+            (r for r in report.repositories if r.fix_now or r.next_steps or r.look_once),
+            key=lambda r: (-len(r.fix_now), -len(r.next_steps), -len(r.look_once), r.name.lower()),
+        )
+        quiet = [r for r in report.repositories if r not in busy and r.files_read]
+        empty = [r for r in report.repositories if r not in busy and not r.files_read]
+        if busy:
+            lines += [
+                "| Repository | Fix now | Next steps | Worth one look | Agent files read |",
+                "|---|---|---|---|---|",
+                *(
+                    f"| `{r.name}` | {len(r.fix_now)} | {len(r.next_steps)} | {len(r.look_once)} | {r.files_read} |"
+                    for r in busy
+                ),
+                "",
+            ]
+        if quiet:
+            lines += [f"Nothing matched in {'the other repositories' if busy else 'these'}: {_names(quiet)}.", ""]
+        if empty:
+            lines += [f"No coding agent files, CI workflows or package settings were found in: {_names(empty)}.", ""]
+        lines.pop()
+
+    if urgent:
+        lines += ["", "## Fix now", ""]
     for number, (repo, item) in enumerate(urgent, start=1):
         where = f"`{item.place}`" + (f" in `{repo.name}`" if total > 1 else "")
         effort = f" ({item.effort})" if item.effort else ""
         lines += [f"{number}. **{item.title}**{effort}, {where}", f"   {item.what_to_do}"]
 
     for heading, field in (("Next steps", "next_steps"), ("Worth one look", "look_once")):
-        groups = _grouped(report.repositories, field)
-        if groups:
-            lines += ["", f"## {heading}", ""]
-        for item, names in groups:
-            where = "In " + ", ".join(f"`{n}`" for n in names) if total > 1 else f"`{item.place}`"
-            lines.append(f"- **{item.title}.** {item.what_to_do} {where}.")
+        grouped = _grouped(report, field)
+        if grouped:
+            lines += ["", f"## {heading}", "", *grouped]
     lines += ["", "## Not checked", ""]
     lines += [f"- {item}" for item in report.not_checked]
     return "\n".join(lines)

@@ -875,15 +875,23 @@ def _check_unread(configs: dict[str, tuple[str, Any]], files: CodingAgentFiles) 
         path for path, (text, parsed) in configs.items()
         if parsed is None and path.lower().endswith(structured) and not _is_blank(text)
     ]
-    unread = [p for p in sorted([*files.unread, *broken]) if not is_non_product_path(p)]
+    large = [p for p in sorted(files.unread) if not is_non_product_path(p)]
+    broken = [p for p in sorted(broken) if not is_non_product_path(p)]
+    unread = sorted([*large, *broken])
     if not unread:
         return []
+    reasons = []
+    if large:
+        reasons.append(f"{listed(large)} {'is' if len(large) == 1 else 'are'} larger than 512 KB or could not be opened")
+    if broken:
+        reasons.append(f"{listed(broken)} could not be parsed")
+    them = "it" if len(unread) == 1 else "them"
     return [finding(
         id="cas-not-checked",
         title="Agent files this check could not read",
         description=(
-            f"{listed(unread)}: larger than 512 KB, or not valid in their format, so nothing in them was checked. "
-            "An agent may still read them. Open them once yourself."
+            f"{'; '.join(reasons)}, so nothing in {them} was checked. "
+            f"An agent may still read {them}. Open {them} once yourself."
         ),
         path=unread[0],
         impact="neutral",

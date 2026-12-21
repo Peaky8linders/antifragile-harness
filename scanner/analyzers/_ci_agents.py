@@ -492,7 +492,7 @@ def _unpinned(workflows: dict[str, tuple[str, list[Job]]], files: CodingAgentFil
         id="cas-ci-unpinned-action",
         title="Third-party actions follow a tag that its owner can move",
         description=(
-            f"{listed(found)} run next to secrets or a writable token. In 2026 attackers moved existing tags of several "
+            f"{listed(found)} {'runs' if len(found) == 1 else 'run'} next to secrets or a writable token. In 2026 attackers moved existing tags of several "
             "popular actions to malicious code. Pin each to a full commit (`owner/action@<40 characters> # v1.2.3`), or "
             "adopt `.github/workflows/actions.lock`."
         ),
