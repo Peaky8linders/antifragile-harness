@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — what a licence costs and how to ask for one
+
+The README's Plans section now names the prices (Pro €99 a month or €950 a year, Team
+€299 a month or €2,870 a year, for one organisation and any number of repositories) and
+sends a request to the contact form at antifragile-ai.net. It used to say to open an
+issue titled `[license]`, which put a purchase in a public tracker and named no price.
+Nothing in the scanner changes: keys are still checked on your machine.
+
 ### Fixed — a chat finding points at a chat
 
 A run over 86 folders of real code put "Conversational AI surface with no
