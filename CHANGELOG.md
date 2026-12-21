@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — a chat finding points at a chat
+
+A run over 86 folders of real code put "Conversational AI surface with no
+Art. 50(1) AI-interaction disclosure" at the top of briefs for projects that
+have no chat. In TypeScript and JavaScript, the check now reads each match in
+its place:
+
+- **Model APIs count where the code calls or loads them.** `llm.chat` inside a
+  string of fix advice, or `langchain` inside a regular expression that looks
+  for it, no longer does.
+- **An example of code in a string is not text on a screen.**
+- **Comparing a role is not a chat.** `if (data.role === "assistant")` in a hook
+  handler or log reader is left out, and so is a sentence that only says
+  "conversation" in passing. Both still count in a file that draws a screen or
+  talks to a model, so a React message list is found as before.
+
+On those 86 folders four findings went away, all wrong, and nothing else
+changed. The benchmark has five new samples: these two mistakes, a React
+message list, a request to a chat route and a direct SDK call.
+
+- **A crafted line of `/[/[/[` no longer stalls a scan** of an MCP server
+  written in JavaScript. Reading it took time that grew with the square of its
+  length.
+
 ## [0.21.0] - 2026-12-21
 
 ### Added — is it safe to open this repository with a coding agent?

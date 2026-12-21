@@ -560,6 +560,95 @@ _BENCHMARK_CORPUS: tuple[BenchmarkSample, ...] = (
             rationale="Executable c2pa.Builder().sign_manifest satisfies Art. 50(2).",
         ),
     ),
+    BenchmarkSample(
+        sample_id="art50_fix_advice_that_shows_a_model_call_clean",
+        files={
+            "src/injection-scanner.ts": (
+                "export const PATTERNS = [{\n  id: 'LLM01',\n"
+                "  regex: /(?:openai|langchain|llm)\\.\\w*(?:create|chat)\\s*\\(|ChatCompletion\\s*\\(/,\n"
+                "  remediation:\n    'Validate user input before passing it to an LLM API:\\n' +\n"
+                "    '  await llm.chat({ messages: [{ role: \"user\", content: sanitized }] });',\n}];\n"
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=False,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="FP trap: a security scanner's fix advice shows an SDK call in a string; nobody chats with it.",
+        ),
+    ),
+    BenchmarkSample(
+        sample_id="art50_transcript_reader_clean",
+        files={
+            "src/cli.ts": (
+                "export function inferEventType(data: Record<string, unknown>): string {\n"
+                '  if (data.role === "user") return "UserPromptSubmit";\n'
+                '  if (data.role === "assistant") return "PostToolUse";\n  return "unknown";\n}\n'
+            ),
+            "src/signatures.ts": 'export const CURRENT = { openai: "client.responses.create" };\n',
+            "src/tips.ts": (
+                'export const TIP = "Each follow-up re-reads the full conversation. Edit your first prompt instead.";\n'
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=False,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="FP trap: comparing a role value, naming an API and a usage tip are not a chat.",
+        ),
+    ),
+    BenchmarkSample(
+        sample_id="art50_react_message_list_gaps",
+        files={
+            "src/MessageList.tsx": (
+                "export function MessageList({ messages }: Props) {\n  return <ul>{messages.map((m) => (\n"
+                '    <li key={m.id} className={m.role === "assistant" ? "left" : "right"}>{m.content}</li>\n'
+                "  ))}</ul>;\n}\n"
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=True,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="The same comparison in a component that draws the messages is a chat screen.",
+        ),
+    ),
+    BenchmarkSample(
+        sample_id="art50_fetch_to_a_chat_route_gaps",
+        files={
+            "src/send.ts": (
+                "export const send = (text: string) =>\n"
+                '  fetch("/api/assistant/messages", { method: "POST", body: JSON.stringify({ text }) });\n'
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=True,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="A front-end chat is often visible only as the route it posts to.",
+        ),
+    ),
+    BenchmarkSample(
+        sample_id="art50_typescript_model_call_gaps",
+        files={
+            "src/reply.ts": (
+                'import Anthropic from "@anthropic-ai/sdk";\n\n'
+                "export async function reply(messages: Message[]) {\n"
+                "  return new Anthropic().messages.create({ model: MODEL, max_tokens: 500, messages });\n}\n"
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=True,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="A direct SDK call that answers a person's messages.",
+        ),
+    ),
     # ── data_pipeline ────────────────────────────────────────────────────
     BenchmarkSample(
         sample_id="dp_training_without_versioning_gaps",

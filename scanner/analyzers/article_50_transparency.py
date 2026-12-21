@@ -41,6 +41,7 @@ import ast
 import re
 from bisect import bisect_left
 from collections.abc import Callable
+from functools import cached_property
 from typing import TypeVar
 
 import structlog
@@ -57,7 +58,13 @@ from scanner.analyzers._base import (
     may_contain_match,
     required_literals,
 )
-from scanner.analyzers._js_flow import JS_EXTENSIONS
+from scanner.analyzers._js_flow import (
+    _MAX_SOURCE_CHARS,
+    JS_EXTENSIONS,
+    JsString,
+    split_strings,
+    strip_comments,
+)
 from scanner.data.role_obligations import ROLE_DEPLOYER, ROLE_PROVIDER
 
 logger = structlog.get_logger(__name__)
@@ -102,9 +109,10 @@ class Art50Signals(BaseModel):
 
 # ─── Surface banks — region-gated; a mention is not a use ────────────────
 
+_CHAT_WORDS = r"\b(chatbot|assistant|conversation(al)?)\b"
 _CHAT_PATTERNS = [
     r"chat\.completions|ChatCompletion|messages\.create|responses\.create",
-    r"\b(chatbot|assistant|conversation(al)?)\b",
+    _CHAT_WORDS,
     r"langchain|llama[-_]?index|llm\.(invoke|chat|complete)",
 ]
 
@@ -371,6 +379,140 @@ def _scan_first(
     return False, "", ""
 
 
+def _scan_chat(ctx: AnalyzerContext) -> tuple[bool, str, str]:
+    """SURFACE scan for a chat. A TS/JS match is read in its place before it counts."""
+    compiled = _compile_surface(_CHAT_PATTERNS)
+    for path, content in ctx.files.items():
+        regions, folded = _surface(ctx, path, content)
+        live = [rx for rx, literals in compiled if may_contain_match(literals, folded)]
+        if not regions or not live:
+            continue
+        reader = None
+        if path.lower().endswith(JS_EXTENSIONS) and len(content) <= _MAX_SOURCE_CHARS:
+            reader = _TsChatReader(content)  # a larger file is a bundle: its matches count as they are
+        for rx in live:
+            if reader:
+                hit = reader.first(rx)
+            else:
+                hit = next((text for _lineno, text in regions if rx.search(text)), None)
+            if hit:
+                return True, path, hit.strip()[:200]
+    return False, "", ""
+
+
+# A string that is itself code: an example in documentation or in fix advice.
+# It has to start with code. A prompt that mentions a call ("You are a helpful
+# assistant. Use search({ query })") is not an example.
+_CODE_EXAMPLE_RE = re.compile(
+    r"\s*(?:(?:export\s+)?(?:const|let|var)\s+(?:[\w$]+\s*[:=]|[{\[])"
+    r"|import\s[^'\"]{1,200}\sfrom\s*['\"]"
+    r"|(?:return\s+)?(?:await\s+)?[\w$]+(?:\.[\w$]+)*\(\s*\{"
+    r"|(?:return\s+)?(?:await\s+)?[\w$]+(?:\.[\w$]+)+\()"
+)
+# A bare value (not a route) next to `===`, or after `case`.
+_BARE_VALUE_RE = re.compile(r"[\w:.-]{1,60}")
+_COMPARED_BEFORE_RE = re.compile(r"(?:[=!]=|\bcase)\s*$")
+_COMPARED_AFTER_RE = re.compile(r"\s*[=!]==?")
+_LOADS_MODULE_RE = re.compile(r"\b(?:require\s*\(|import\s*\(?)\s*$")
+_NAMES_AN_AI_RE = re.compile(
+    r"\b(?:chatbot|assistant|llm|bot|you\s+are|you're)\b|(?<![-/@\w])ai(?![/\w])", re.IGNORECASE
+)
+_SENTENCE_WORDS = 5  # "Start a new conversation" is a label
+_DRAWS_A_SCREEN_RE = re.compile(
+    r"</[A-Za-z>]|/>|\b(?:innerHTML|insertAdjacentHTML|createElement|appendChild)\b"
+    r"|\bdocument\.(?:querySelector|getElement|body)"
+)
+_TALKS_TO_A_MODEL_RE = re.compile(
+    r"(?:\bfrom|\bimport|\brequire\s*\(|\bimport\s*\()\s*['\"](?:"
+    r"ai|openai|ollama|cohere-ai|groq-sdk|langchain|llamaindex|@anthropic-ai/sdk|@azure/openai"
+    r"|@google/genai|@google/generative-ai|@huggingface/inference|@aws-sdk/client-bedrock-runtime"
+    r"|@(?:ai-sdk|langchain|mistralai|openrouter)/[\w./-]+"
+    r")(?:/[\w./-]+)?['\"]|/chat/completions\b|/v1/messages\b"
+)
+
+
+class _TsChatReader:
+    """Tells a chat in a TS/JS file from code that only mentions one.
+
+    The name of a model API (``llm.chat``, ``langchain``) counts where the code
+    calls or loads it, not inside a string or a regular expression. The words
+    (``assistant``, ``conversation``) also count in strings and JSX text, since
+    a front-end chat is often visible only there, with these exceptions:
+
+    * the string is itself code, such as an example in fix advice;
+    * the string is a value being compared (``data.role === "assistant"``), or a
+      sentence that says "conversation" and names no AI. Transcript readers and
+      usage tips have both. They still count in a file that draws a screen or
+      talks to a model, where they are part of a chat.
+    """
+
+    def __init__(self, content: str) -> None:
+        self._source = strip_comments(content)
+        self._code, strings = split_strings(self._source)
+        self._calls, self._copy = _ts_tokens_at(content)
+        self._strings = sorted(strings, key=lambda string: string.start)
+        self._starts = [string.start for string in self._strings]
+        self._outer: list[int] = []  # for each string, the template whose `${...}` it stands in
+        open_strings: list[int] = []
+        for index, string in enumerate(self._strings):
+            while open_strings and self._strings[open_strings[-1]].end <= string.start:
+                open_strings.pop()
+            self._outer.append(open_strings[-1] if open_strings else -1)
+            open_strings.append(index)
+
+    def first(self, rx: re.Pattern[str]) -> str | None:
+        """The first token matching ``rx`` that is a chat."""
+        words = rx.pattern == _CHAT_WORDS
+        for at, token in self._calls:
+            if rx.search(token) and (self._code[at] != " " or (words and self._is_shown(at, token))):
+                return token
+        for at, token in self._copy:
+            if rx.search(token) and (self._is_shown(at, token) if words else self._is_loaded(at)):
+                return token
+        return None
+
+    def _string_at(self, at: int) -> int:
+        """Index of the innermost string around ``at``; -1 in code and JSX text."""
+        index = bisect_left(self._starts, at) - 1
+        while index >= 0 and self._strings[index].end <= at:
+            index = self._outer[index]
+        return index
+
+    def _is_loaded(self, at: int) -> bool:
+        index = self._string_at(at)
+        if index < 0:
+            return False
+        start = self._strings[index].start
+        return bool(_LOADS_MODULE_RE.search(self._code, max(0, start - 20), start))
+
+    def _is_shown(self, at: int, token: str) -> bool:
+        if self._source[at] == " ":
+            return False  # inside a regular expression
+        index = self._string_at(at)
+        if index >= 0:
+            string = self._strings[index]
+            if _CODE_EXAMPLE_RE.match(string.text, 0, _MAX_LITERAL_LEN):
+                return False
+            if self._is_compared(string):
+                return self._in_a_chat
+            if len(string.text) <= _MAX_LITERAL_LEN and "\n" not in string.text:
+                token = string.text  # the token can be a part of it, cut at an apostrophe
+        # A sentence that says "conversation" in passing, with no AI in it.
+        aside = len(token.split()) >= _SENTENCE_WORDS and not _NAMES_AN_AI_RE.search(token)
+        return not aside or self._in_a_chat
+
+    def _is_compared(self, string: JsString) -> bool:
+        return bool(_BARE_VALUE_RE.fullmatch(string.text)) and bool(
+            _COMPARED_BEFORE_RE.search(self._code, max(0, string.start - 20), string.start)
+            or _COMPARED_AFTER_RE.match(self._code, string.end)
+        )
+
+    @cached_property
+    def _in_a_chat(self) -> bool:
+        """The file draws a screen or talks to a model."""
+        return bool(_DRAWS_A_SCREEN_RE.search(self._source) or _TALKS_TO_A_MODEL_RE.search(self._source))
+
+
 def _is_product_code(path: str) -> bool:
     """A control may only be evidenced from non-test product source."""
     low = path.lower().replace("\\", "/")
@@ -508,11 +650,20 @@ _TS_COPY_RE = re.compile(r"['\"`]([^'\"`\n]{1,200})['\"`]|>([^<>{}\n]{4,200})<")
 
 def _ts_tokens(content: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """Lexical TS/JS tokeniser stripping comments first. Returns (callsites, copy)."""
-    stripped = _TS_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), content)
     # Offsets of every newline: the line of a match is one bisect away, where
     # counting newlines from the top of the file for each token was quadratic
     # (30 of this analyzer's 47 seconds on one repository).
-    newlines = [m.start() for m in _NEWLINE_RE.finditer(stripped)]
+    newlines = [m.start() for m in _NEWLINE_RE.finditer(content)]
+    calls, copy = _ts_tokens_at(content)
+    return (
+        [(bisect_left(newlines, at) + 1, tok) for at, tok in calls],
+        [(bisect_left(newlines, at) + 1, tok) for at, tok in copy],
+    )
+
+
+def _ts_tokens_at(content: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """The same call sites and copy, each with its offset in ``content``."""
+    stripped = _TS_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), content)
     calls: list[tuple[int, str]] = []
     copy: list[tuple[int, str]] = []
     for m in _TS_CALLSITE_RE.finditer(stripped):
@@ -526,11 +677,11 @@ def _ts_tokens(content: str) -> tuple[list[tuple[int, str]], list[tuple[int, str
                 continue
         tok = next((g for g in m.groups() if g), "")
         if tok:
-            calls.append((bisect_left(newlines, m.start()) + 1, tok))
+            calls.append((m.start(), tok))
     for m in _TS_COPY_RE.finditer(stripped):
         tok = m.group(1) or m.group(2) or ""
         if tok.strip():
-            copy.append((bisect_left(newlines, m.start()) + 1, tok.strip()))
+            copy.append((m.end() - 1 - len(tok.lstrip()), tok.strip()))
     return calls, copy
 
 
@@ -575,7 +726,7 @@ def _scan_control(
 
 def detect_art50_signals(ctx: AnalyzerContext) -> Art50Signals:
     """Detect the Art. 50 surfaces and hard-gated controls over ``ctx.files``."""
-    has_chat, chat_file, chat_line = _scan_first(ctx, _CHAT_PATTERNS)
+    has_chat, chat_file, chat_line = _scan_chat(ctx)
     has_gen, gen_file, gen_line, gen_modalities = _scan_generation(ctx)
     has_deepfake, df_file, df_line = _scan_first(ctx, _DEEPFAKE_PATTERNS, executable_only=True)
     has_emotion, emo_file, emo_line = _scan_first(ctx, _EMOTION_BIOMETRIC_PATTERNS, executable_only=True)
