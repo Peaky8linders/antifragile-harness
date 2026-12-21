@@ -146,35 +146,27 @@ def _opens_regex(source: str, position: int) -> bool:
     j = position - 1
     while j >= 0 and source[j] in " \t\r\n":
         j -= 1
+    if source[j:position] == "<" or (source[j:j + 1] == "}" and source.startswith("/>", position)):
+        return False  # JSX: `</p>`, and `/>` after `{...props}`
     if j < 0 or source[j] in _REGEX_AFTER_CHARS:
         return True
     word = _TRAILING_WORD_RE.search(source, max(0, j - 15), j + 1)
     return bool(word and word.group(0) in _REGEX_AFTER_WORDS)
 
 
+_REGEX_LITERAL_RE = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])*/", re.DOTALL)
+_MAX_REGEX_CHARS = 2_000
+
+
 def _regex_end(source: str, start: int) -> int:
     """Index just past the regular-expression literal whose `/` is at ``start``; -1 if it is not one.
 
     A `/` inside a class (`[/]`) or escaped (`\\/`) does not close it, and a line
-    break means the `/` was a division after all.
+    break means the `/` was a division after all. The length is bounded because
+    each `/` of a line of thousands of `/[` read on to the end of that line.
     """
-    i, n = start + 1, len(source)
-    in_class = False
-    while i < n:
-        ch = source[i]
-        if ch == "\n":
-            return -1
-        if ch == "\\":
-            i += 2
-            continue
-        if in_class:
-            in_class = ch != "]"
-        elif ch == "[":
-            in_class = True
-        elif ch == "/":
-            return i + 1
-        i += 1
-    return -1
+    literal = _REGEX_LITERAL_RE.match(source, start, start + _MAX_REGEX_CHARS)
+    return literal.end() if literal else -1
 
 
 def strip_comments(source: str) -> str:
@@ -266,6 +258,94 @@ def blank_strings(text: str) -> str:
             out.append("\n" if ch == "\n" else " ")
         i += 1
     return "".join(out)
+
+
+@dataclass(frozen=True)
+class JsString:
+    """A string or template literal: where its quotes are, and its text with each `${...}` emptied."""
+
+    start: int
+    end: int
+    text: str
+
+
+_QUOTED_RE = re.compile(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"", re.DOTALL)
+_CODE_STOP_RE = re.compile(r"[\"'`{}]")
+_TEMPLATE_STOP_RE = re.compile(r"\\|`|\$\{")
+
+
+def _follows_a_word(text: str, position: int) -> bool:
+    """True for the quote in `Don't`, false for the one in minified `return'x'`."""
+    word = _TRAILING_WORD_RE.search(text, max(0, position - 15), position)
+    return bool(word and word.group(0) not in _KEYWORDS | _REGEX_AFTER_WORDS)
+
+
+def split_strings(text: str) -> tuple[str, list[JsString]]:
+    """The code of ``text`` with its strings blanked, and those strings in order of their end.
+
+    ``text`` has been through :func:`strip_comments`. Unlike :func:`blank_strings`
+    this keeps the code inside `${...}`, because a call made there is a call. An
+    apostrophe in JSX text (`Don't`) is not a string: it follows a letter, or has
+    no partner on its line.
+    """
+    out: list[str] = []
+    strings: list[JsString] = []
+    templates: list[tuple[int, list[str]]] = []  # start and text of each open template
+    braces: list[int] = []  # one entry per open `${`: the `{` depth inside it
+    unpaired = {"'": 0, '"': 0}  # up to where a quote is known to have no partner
+    i, n = 0, len(text)
+
+    def blank(chunk: str) -> str:
+        return "".join("\n" if c == "\n" else " " for c in chunk)
+
+    while i < n:
+        in_template = len(templates) > len(braces)
+        stop = (_TEMPLATE_STOP_RE if in_template else _CODE_STOP_RE).search(text, i)
+        at = stop.start() if stop else n
+        chunk = text[i:at]
+        out.append(blank(chunk) if in_template else chunk)
+        if in_template:
+            templates[-1][1].append(chunk)
+        if stop is None:
+            break
+        mark, i = stop.group(0), stop.end()
+        if mark == "\\":
+            templates[-1][1].append(text[at:at + 2])
+            out.append(blank(text[at:at + 2]))
+            i = at + 2
+        elif mark == "${":
+            templates[-1][1].append("${}")
+            out.append("  ")
+            braces.append(0)
+        elif mark == "`" and in_template:
+            start, parts = templates.pop()
+            strings.append(JsString(start, i, "".join(parts)))
+            out.append(mark)
+        elif mark == "`":
+            templates.append((at, []))
+            out.append(mark)
+        elif mark == "'" and _follows_a_word(text, at):
+            out.append(mark)
+        elif mark in "\"'":
+            quoted = _QUOTED_RE.match(text, at) if at >= unpaired[mark] else None
+            if quoted is None:
+                if at >= unpaired[mark]:  # nor has any later one on this line: do not look again
+                    newline = text.find("\n", at)
+                    unpaired[mark] = n if newline == -1 else newline
+                out.append(mark)
+                continue
+            i = quoted.end()
+            strings.append(JsString(at, i, text[at + 1:i - 1]))
+            out.append(mark + blank(text[at + 1:i - 1]) + mark)
+        elif braces and mark == "}" and not braces[-1]:
+            braces.pop()  # the `}` of `${...}`: back in the template's text
+            out.append(" ")
+        else:
+            if braces:
+                braces[-1] += 1 if mark == "{" else -1
+            out.append(mark)
+    strings += [JsString(start, n, "".join(parts)) for start, parts in templates]
+    return "".join(out), strings
 
 
 def _balanced(text: str, start: int, stop_at_comma: bool) -> int:
