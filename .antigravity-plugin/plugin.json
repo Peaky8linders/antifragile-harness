@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antifragile-harness",
   "displayName": "Antifragile Harness",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "description": "Offline checks for code built with coding agents: whether a repository is safe to open with an agent (start-up commands, hidden instructions, switched-off approvals, CI agents strangers can start), and EU AI Act and AI-security evidence and gaps. Starts a local MCP server with uv (https://docs.astral.sh/uv/); nothing is uploaded.",
   "keywords": [
     "security",

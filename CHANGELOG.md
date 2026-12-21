@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.21.1] - 2026-12-22
 
 ### Changed — what a licence costs and how to ask for one
 
@@ -38,6 +38,12 @@ message list, a request to a chat route and a direct SDK call.
 - **A crafted line of `/[/[/[` no longer stalls a scan** of an MCP server
   written in JavaScript. Reading it took time that grew with the square of its
   length.
+
+### Fixed — the Antigravity manifest follows its schema
+
+`.antigravity-plugin/plugin.json` had a `category` field that Antigravity's published
+schema does not allow. The README now says which coding agents the plugin was tried in,
+and has the install commands for Codex and Copilot that were missing.
 
 ## [0.21.0] - 2026-12-21
 
