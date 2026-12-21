@@ -230,16 +230,29 @@ and the MCP server; the slash commands are Claude Code's. Each needs uv, as abov
 
 ```bash
 gemini extensions install https://github.com/Peaky8linders/antifragile-harness   # Gemini CLI
-agy plugin install https://github.com/Peaky8linders/antifragile-harness           # Antigravity
-codex plugin marketplace add Peaky8linders/antifragile-harness                     # Codex, then install it from the plugin list
-copilot plugin marketplace add Peaky8linders/antifragile-harness                   # GitHub Copilot CLI
+agy plugin install https://github.com/Peaky8linders/antifragile-harness           # Antigravity CLI
+codex plugin marketplace add Peaky8linders/antifragile-harness                     # Codex: add the catalogue,
+codex plugin add antifragile-harness@antifragile-harness                           #   then install the plugin
+copilot plugin marketplace add Peaky8linders/antifragile-harness                   # GitHub Copilot CLI: add the catalogue,
+copilot plugin install antifragile-harness@antifragile-harness                     #   then install the plugin
 ```
 
-In VS Code, run **Chat: Install Plugin from Source** with the repository URL. Cursor and Grok Build
-have no install-from-GitHub command for individuals: copy the repository to
-`~/.cursor/plugins/local/antifragile-harness`, or ask the admin of a team marketplace to import it.
-These manifests follow each vendor's documentation as of December 2026 and have not yet been
-tried on every agent; if one fails to load, please open an issue.
+In VS Code, run **Chat: Install Plugin from Source** with the repository URL. For the others, copy
+the repository into a folder named `antifragile-harness` in the agent's plugin folder:
+`~/.gemini/config/plugins/` for the Antigravity app, `~/.cursor/plugins/local/` for Cursor and
+`~/.grok/plugins/` for the Grok Build terminal. The admin of a Cursor team marketplace can also
+import the repository.
+
+What has been tried, as of December 2026:
+
+- **Codex** (CLI 0.162.0, Windows): installed from a local copy of this repository. All 16 skills
+  load, and the MCP server connects with its 14 tools.
+- **Antigravity** (app 2.42.0, Windows): the app finds the plugin and turns it on. It was not signed
+  in, so the skills and the MCP server have not been confirmed.
+- **Gemini CLI, Copilot, VS Code, Cursor and Grok Build**: checked against each vendor's
+  documentation only, not yet loaded.
+
+If one fails to load, please open an issue.
 
 ### MCP server for other clients
 
