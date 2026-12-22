@@ -22,6 +22,7 @@ from scanner.analyzers._agent_path_model import (
     ONE_AFTER_ANOTHER,
     OTHER_AGENTS,
     OTHER_END,
+    SOUNDS_LIKE_A_CHECK_RE,
     STORES_HISTORY,
     AgentPath,
     Evidence,
@@ -90,7 +91,6 @@ _TEST_RUN_RE = re.compile(
 _TEST_COMMAND_RE = re.compile(r"(?:npx )?(?:jest|vitest|mocha|tsc|eslint|playwright|pytest|(?:npm|yarn|pnpm|bun)(?: run)? (?:test|lint|typecheck)|(?:go|cargo) test)\b")
 _WRITES_RE = re.compile(r"\b(?:writeFile|writeFileSync|appendFile|exec|execSync|spawn|execa)\s*\(")
 _CHANGES_FILES_RE = re.compile(r"write|edit|patch|createFile|saveFile|shell|bash|exec|runCommand|terminal", re.IGNORECASE)
-_NOT_A_CHECK_RE = re.compile(r"(?:console|logger|log|messages|results?|events?|res|stream|writer)\b.*|push|emit|log|print|send|write", re.IGNORECASE)
 _TOOL_NAME_RE = re.compile(r"\bname\s*:\s*['\"`]([^'\"`\n]{1,80})['\"`]")
 _RUNS_AN_AGENT_RE = re.compile(r"\.\s*(?:asTool)\s*\(")
 
@@ -294,7 +294,7 @@ class _Reader:
             for call in STARTS_TOOL_RE.finditer(code, *function.body):
                 name = re.sub(r"\s", "", call.group(1) or "")
                 before = code[max(0, call.start() - 40):call.start()].rstrip().removesuffix("await").rstrip()
-                if name and before[-1:] in (";", "{", "}", "") and not _NOT_A_CHECK_RE.fullmatch(name):
+                if name and before[-1:] in (";", "{", "}", "") and SOUNDS_LIKE_A_CHECK_RE.search(name):
                     found.append(f"{label(name.rpartition('.')[2], 'a function')}()")
         return listed(found) if found else ""
 

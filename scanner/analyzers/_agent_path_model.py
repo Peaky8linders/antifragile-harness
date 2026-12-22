@@ -84,6 +84,12 @@ JUDGE = (
 FIXED_SERVER = "Its MCP server's version is fixed. Are the operations, their arguments and the server's credentials limited too?"
 
 
+# A function before a tool call that sounds like it decides. `record_call(name, args)` does not.
+SOUNDS_LIKE_A_CHECK_RE = re.compile(
+    r"auth|allow|permi|check|verif|validat|guard|approv|confirm|polic|ensure|requir|assert|enforce|restrict|\bcan[_A-Z]|\bmay[_A-Z]", re.IGNORECASE
+)
+
+
 def gate(names: str) -> str:
     return (
         f"{names} checks a tool call before it runs. Does it cover every tool, and does it decide whether this person "

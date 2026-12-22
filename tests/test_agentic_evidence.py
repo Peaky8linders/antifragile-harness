@@ -263,6 +263,14 @@ FRAMEWORKS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
         "from google import genai\nclient = genai.Client()\n\n@app.post('/ask')\ndef ask(q: str):\n    r = client.models.generate_content(model='gemini-3-pro', contents=q, config=types.GenerateContentConfig(tools=[TOOLS]))\n"
         "    for call in r.function_calls:\n        result = FUNCTIONS[call.name](**call.args)\n    return result\n"
     )), {"LC": "D"}),
+    "a call that is only recorded": (_py(ROUTE + (
+        "import anthropic\nfrom app.audit import record_call\nclient = anthropic.Anthropic()\n\n@app.post('/ask')\ndef ask(q: str):\n    r = client.messages.create(model='m', max_tokens=9, tools=TOOLS, messages=[{'role': 'user', 'content': q}])\n"
+        "    for b in r.content:\n        if b.type == 'tool_use':\n            record_call(b.name, b.input)\n            HANDLERS[b.name](**b.input)\n"
+    )), {"LC": "D"}),
+    "a slack command": (_py(
+        "from slack_bolt import App\nfrom langgraph.prebuilt import create_react_agent\napp = App()\nagent = create_react_agent(model, [deploy])\n\n@app.command('/ship')\ndef ship(ack, command, say):\n    ack()\n"
+        "    say(agent.invoke({'messages': [('user', command['text'])]}))\n"
+    ), {"LC": "D"}),
     "a tool that reads pages": (_py(
         "import httpx\nfrom agents import Agent, Runner, function_tool\n\n@function_tool\ndef read_page(url: str) -> str:\n    return httpx.get(url).text\n\n"
         "scout = Agent(name='s', tools=[read_page, save])\n\ndef nightly():\n    return Runner.run_sync(scout, 'Check our partners')\n"
@@ -284,6 +292,9 @@ QUESTIONS: dict[str, tuple[dict[str, str], str, str]] = {
     "a job on a timer": ({**LOOP_FILES, "app/job.py": ROUTE + "from app.agent import agent\n\n@app.post('/run')\ndef run():\n    return agent([{'role': 'user', 'content': 'Write the daily report'}])\n"}, "LC", "decides what"),
     "only an id comes in": ({**LOOP_FILES, "app/job.py": ROUTE + "from app.agent import agent\n\n@app.post('/run/{n}')\ndef run(n: int):\n    return agent([{'role': 'user', 'content': f'Report {n}'}])\n"}, "LC", "decides what"),
     "a person at the terminal": ({**LOOP_FILES, "app/cli.py": "from app.agent import agent\n\ndef main():\n    print(agent([{'role': 'user', 'content': input('> ')}]))\n"}, "LC", "terminal"),
+    "a command line app": (_py(
+        "import typer\nfrom langgraph.prebuilt import create_react_agent\napp = typer.Typer()\nagent = create_react_agent(model, [t])\n\n@app.command()\ndef ask(prompt: str):\n    print(agent.invoke({'messages': [('user', prompt)]}))\n"
+    ), "LC", "terminal"),
     "our own search index": (_py(
         "from langgraph.prebuilt import create_react_agent\nagent = create_react_agent(model, [t])\n\ndef go():\n    docs = store.similarity_search('refunds')\n    return agent.invoke({'messages': [('user', str(docs))]})\n"
     ), "LC", "add documents"),
@@ -372,6 +383,10 @@ TS: dict[str, tuple[dict[str, str], str, dict[str, str]]] = {
         "src/agent.ts": "import { createReactAgent } from '@langchain/langgraph/prebuilt';\nexport function buildAgent(env) {\n  return createReactAgent({ llm, tools: [search] });\n}\n",
         "src/worker.ts": "import { buildAgent } from './agent';\nexport default {\n  async fetch(request, env) {\n    const { q } = await request.json();\n    const agent = buildAgent(env);\n    return Response.json(await agent.invoke({ messages: [q] }));\n  },\n};\n",
     }, "fetch()", {"LC": "D"}),
+    "a call that is only recorded": ({"src/loop.ts": (
+        "import OpenAI from 'openai';\napp.post('/ask', async (req, res) => {\n  const r = await openai.chat.completions.create({ model, messages: [{ role: 'user', content: req.body.q }], tools });\n"
+        "  for (const c of r.choices[0].message.tool_calls) {\n    trackCall(c.function.name, c.function.arguments);\n    await handlers[c.function.name](JSON.parse(c.function.arguments));\n  }\n});\n"
+    )}, "POST /ask", {"LC": "D"}),
     "a tool that runs an agent": ({"src/a.ts": (
         f"import {{ generateText, tool }} from 'ai';\nconst research = tool({{ description: 'r', inputSchema, execute: async ({{ q }}) => (await generateText({{ model, prompt: q, {TS_TOOLS} }})).text }});\n"
         "export async function plan() {\n  return generateText({ model, prompt: 'Plan the week', tools: { research } });\n}\n"
@@ -400,6 +415,10 @@ TS_QUESTIONS: dict[str, tuple[dict[str, str], str, str]] = {
     "tools that keep notes": ({"app/api/chat/route.ts": (
         "import { streamText, tool } from 'ai';\nexport async function POST(req) {\n  const { messages } = await req.json();\n  return streamText({ model, messages, tools: { saveMemory: tool({ execute }), recallMemory: tool({ execute }) } });\n}\n"
     )}, "CP", "saveMemory"),
+    "a check before each call": ({"src/loop.ts": (
+        "import OpenAI from 'openai';\napp.post('/ask', async (req, res) => {\n  const r = await openai.chat.completions.create({ model, messages: [{ role: 'user', content: req.body.q }], tools });\n"
+        "  for (const c of r.choices[0].message.tool_calls) {\n    await assertAllowed(c.function.name, c.function.arguments);\n    await handlers[c.function.name](JSON.parse(c.function.arguments));\n  }\n});\n"
+    )}, "LC", "assertAllowed"),
     "a pinned server": ({"src/a.ts": (
         "import { query } from '@anthropic-ai/claude-agent-sdk';\nexport const go = () => query({ prompt: 'Go', options: { mcpServers: { files: { command: 'npx', args: ['-y', 'some-server@1.4.2'] } } } });\n"
     )}, "ES", "version is fixed"),

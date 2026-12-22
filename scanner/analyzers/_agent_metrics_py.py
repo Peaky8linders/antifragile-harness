@@ -28,6 +28,7 @@ from scanner.analyzers._agent_path_model import (
     OTHER_AGENTS,
     OTHER_END,
     OWN_WORD,
+    SOUNDS_LIKE_A_CHECK_RE,
     WRITES_AND_READS,
     AgentPath,
     Evidence,
@@ -57,6 +58,7 @@ from scanner.analyzers._agent_paths_py import (
     chains_to,
     find_sites,
     handler_name,
+    is_command_line,
     keyword_of,
     last_of,
     matched_arguments,
@@ -121,7 +123,6 @@ _MCP_STARTS = frozenset({"StdioServerParameters", "MCPServerStdio", "StdioConnec
 _ACTS_THROUGH = frozenset({
     "tools", "toolsets", "builtin_tools", "mcp_servers", "mcp_config", "capabilities", "agents", "additional_authorized_imports",
 }) | HANDS_OVER_TO
-_NOT_A_CHECK = frozenset({"print", "info", "debug", "warning", "error", "exception", "append", "log", "put", "emit", "write", "record", "add"})
 
 
 class _Reader:
@@ -378,6 +379,8 @@ class _Reader:
 
     def _handed_in(self, unit: Unit) -> dict[str, Text]:
         """What people send to a route, a bot handler or a widget's function."""
+        if is_command_line(unit):
+            return {p.arg: Text("T", unit.path, unit.line, "the terminal") for p in unit.params}
         if not handler_name(self.project, unit):
             return {}
         out: dict[str, Text] = {}
@@ -441,7 +444,8 @@ class _Reader:
                 name = last_of(_callee(call.func))
                 target = self.project.target(unit, call)
                 is_tool = name in self.names or name == "call_tool"
-                if name and not is_tool and name not in _NOT_A_CHECK and (id(call) in deciding or (target is not None and _refuses(target))):
+                decides = id(call) in deciding and SOUNDS_LIKE_A_CHECK_RE.search(name)
+                if name and not is_tool and (decides or (target is not None and _refuses(target))):
                     found.append(f"{label(name, 'a function')}()")
         for made in [self.site.call, self.site.maker, *self._options()]:
             found += _asks_first(made)

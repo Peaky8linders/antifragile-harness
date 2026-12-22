@@ -41,7 +41,7 @@ _MAX_CALLERS = 200
 _MAX_WALK = 600
 
 _ROUTES = frozenset({"post", "get", "put", "patch", "delete", "route", "websocket", "api_route", "api_view"})
-_BOT_EVENTS = frozenset({"event", "message", "message_handler", "on_message", "command", "slash_command"})
+_BOT_EVENTS = frozenset({"event", "message", "message_handler", "on_message", "slash_command"})
 _BOT_RECEIVER_RE = re.compile(r"^(?:app|bot|client|dp|router|cl|chainlit|slack_app|tree|application)$")
 _ROUTE_RE = re.compile(r"/[\w/{}<>:.\-]{0,80}")
 
@@ -431,6 +431,16 @@ def find_sites(project: Project) -> tuple[list[Site], set[str]]:
 # ─── The ways in ────────────────────────────────────────────────────────
 
 
+def is_command_line(unit: Unit) -> bool:
+    """``@app.command()`` of Typer or Click; Slack's ``@app.command("/ship")`` and a Discord bot's are typed by people elsewhere."""
+    for decorator in getattr(unit.node, "decorator_list", ()):
+        receiver, _, last = _callee(decorator).rpartition(".")
+        if last == "command" and last_of(receiver) not in ("bot", "client", "tree", "dp", "router", "slack_app"):
+            given = decorator.args[0] if isinstance(decorator, ast.Call) and decorator.args else None
+            return not (isinstance(given, ast.Constant) and str(given.value).startswith("/"))
+    return False
+
+
 def handler_name(project: Project, unit: Unit) -> str:
     """``"POST /chat"`` for a route, the function's name for a bot or widget handler, ``""`` for others."""
     if not unit.name:
@@ -447,6 +457,8 @@ def handler_name(project: Project, unit: Unit) -> str:
                 return f"{label(verb.upper(), '')} {address}".strip()
             return unit.shown
         if last in _BOT_EVENTS and _BOT_RECEIVER_RE.match(last_of(receiver)):
+            return unit.shown
+        if last == "command" and not is_command_line(unit):
             return unit.shown
     if unit.name in ("lambda_handler", "on_message"):
         return unit.shown
