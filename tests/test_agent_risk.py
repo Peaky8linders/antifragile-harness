@@ -225,3 +225,46 @@ def test_drafts_are_written_and_never_replace_a_finished_one(
 
 def test_a_folder_that_does_not_exist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert _run(monkeypatch, str(tmp_path / "nothing"), "--agent-risk") != 0
+
+
+# ─── From an agent: MCP tool, slash command, skill ──────────────────────
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_the_mcp_tool_returns_the_worksheet(tmp_path: Path) -> None:
+    from scanner.mcp_server import tool_agent_risk_worksheet
+
+    root = _write(tmp_path, SAMPLES["LC:D user text"])
+    concise = tool_agent_risk_worksheet(str(root), response_format="concise")
+    assert concise["paths"] == 1 and concise["worksheet_markdown"].startswith("# Agent risk worksheet")
+    assert len(concise["worksheet_markdown"]) // 4 < 1500
+    detailed = tool_agent_risk_worksheet(str(root), response_format="detailed")
+    assert detailed["paths"][0]["vector"] == "AIVSS:1.0/LC:D/CP:X/AP:X/RH:X/ES:X"
+    assert "error" in tool_agent_risk_worksheet(str(tmp_path / "missing"))
+
+
+def test_the_slash_command_prefers_the_mcp_tool() -> None:
+    text = (REPO_ROOT / "commands" / "agent-risk.md").read_text(encoding="utf-8")
+    assert "If the scanner MCP server is connected, call `agent_risk_worksheet" in text
+    assert text.index("agent_risk_worksheet") < text.index("uvx")
+    assert '--from "${CLAUDE_PLUGIN_ROOT}" antifragile-scan' in text and "--agent-risk --markdown" in text
+    assert "allowed-tools" not in text  # it gates the Skill call and breaks headless runs
+
+
+def test_the_skill_asks_and_never_decides() -> None:
+    text = (REPO_ROOT / "skills" / "agent-risk-rating" / "SKILL.md").read_text(encoding="utf-8")
+    head = text.split("---")[1]
+    assert "name: agent-risk-rating" in head and "description: \"Use when" in head
+    for metric, values in {"LC": "DIMN", "CP": "CSN", "AP": "LCN", "RH": "DPN", "ES": "WMN"}.items():
+        for value in values:
+            assert f"{metric}:{value}" in text, f"{metric}:{value}"
+    assert "leave it `X`" in text and "## Common rationalizations" in text
+    assert "Never fill in a value the person has not confirmed" in text
+    assert "agent_risk_worksheet" in text and "--agent-risk" in text  # also without Claude Code
+    assert len(text.splitlines()) < 500
+
+
+def test_the_start_skill_knows_the_worksheet() -> None:
+    text = (REPO_ROOT / "skills" / "using-antifragile-harness" / "SKILL.md").read_text(encoding="utf-8")
+    assert "/agent-risk" in text
