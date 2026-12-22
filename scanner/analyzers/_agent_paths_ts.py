@@ -76,6 +76,7 @@ _SERVER_ACTIONS_RE = re.compile(r"\A\s*['\"]use server['\"]")
 _ADDRESS_RE = re.compile(r"/[\w/{}\[\]:.*\-]{0,100}")
 _MAX_SITES = 60  # per file
 _MAX_NAMES = 300  # looked up in one piece of code
+_MAX_WORDS = 2_000  # read in one piece of code: more than a long function has
 _MAX_PIECES = 120  # pieces of code followed from one path
 
 
@@ -228,6 +229,7 @@ class Project:
         self._files: dict[str, SourceFile] = {}
         self._units: dict[tuple[str, int], Unit] = {}
         self._callers: dict[int, list[tuple[Unit, Span]]] = {}
+        self._names: dict[Span, list[tuple[str, int]]] = {}
         self._endings: dict[str, str] = {}
         for path in sorted(self.known, key=lambda p: (p.count("/"), p)):
             parts = re.sub(r"(?:/index)?\.\w+$", "", path).split("/")
@@ -286,11 +288,18 @@ class Project:
             found = found or (self._exported(target, name, hops + 1) if target else [])
         return found
 
-    def names_in(self, span: Span) -> Iterator[tuple[str, int]]:
+    def names_in(self, span: Span) -> list[tuple[str, int]]:
         """Each name used in a piece of code, once, without object keys."""
+        if span not in self._names:
+            self._names[span] = list(self._read_names(span))
+        return self._names[span]
+
+    def _read_names(self, span: Span) -> Iterator[tuple[str, int]]:
         code = self.get(span.path).code
         seen: set[str] = set()
-        for match in _NAME_RE.finditer(code, span.start, span.end):
+        for count, match in enumerate(_NAME_RE.finditer(code, span.start, span.end)):
+            if count > _MAX_WORDS:
+                return
             name = match.group(1)
             if name in seen or name in _KEYWORDS:
                 continue
@@ -452,7 +461,7 @@ class _Finder:
                         if found:
                             return found
         if hops < 3 and span.end - span.start < 1_500:  # `const agent = buildAgent(env)`, `const app = graph.compile()`
-            for name, at in list(self.project.names_in(span))[:12 if hops else 4]:
+            for name, at in self.project.names_in(span)[:12 if hops else 4]:
                 for value in self.project.value_of(span.path, name, at):
                     found = self._maker_in(value, hops + 1)
                     if found:

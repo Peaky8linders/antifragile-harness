@@ -169,7 +169,7 @@ class _Reader:
                 break
             if word.start() < after:
                 continue
-            name, calls = re.sub(r"\s", "", word.group(2)).removeprefix("this."), word.group(3)
+            name, calls = "".join(word.group(2).split()).removeprefix("this."), word.group(3)
             here = (span.path, source.file.line_of(word.start()))
             text: Text | None = None
             if not word.group(1):
