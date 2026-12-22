@@ -786,6 +786,27 @@ def tool_check_agent_security(path: str = ".", response_format: str = "detailed"
     return report.model_dump()
 
 
+def tool_agent_risk_worksheet(path: str = ".", response_format: str = "detailed") -> dict:
+    """The agent half of an OWASP AIVSS 1.0 rating for the product at *path*.
+
+    A range with evidence and open questions, never a rating. ``"concise"``
+    returns the markdown worksheet, ``"detailed"`` every path and metric.
+    """
+    from scanner.agent_risk import agent_risk, format_agent_risk
+
+    try:
+        resolved = _validate_scan_path(path)
+    except ValueError as exc:
+        return {"error": str(exc), "path": _clean_str(path, 120)}
+    try:
+        report = agent_risk(resolved)
+    except Exception:  # raised while reading the folder's files: the message may be planted text
+        return {"error": "the check stopped on an unexpected file in this folder", "path": _clean_str(path, 120)}
+    if not _is_detailed(response_format):
+        return {"applies": report.applies, "paths": len(report.paths), "worksheet_markdown": format_agent_risk(report)}
+    return report.model_dump()
+
+
 def tool_export_sarif(
     path: str = ".",
     output_path: str = "eu-ai-act.sarif.json",
@@ -1136,8 +1157,9 @@ def build_server():  # noqa: ANN201  (returns MCPServer/FastMCP — type only av
         "27002/42001, NIST AI RMF, GDPR, OWASP), ingest_security_reports (Claude Code Security, "
         "SARIF, Claude Compliance API), remediation_loop (fix plan; writes only with apply=true), "
         "export_sarif, generate_dossier, generate_visual_graph, regulatory_applicability, "
-        "get_article, list_dimensions, incidents, agentic_taxonomy, and check_agent_security (is it "
-        "safe to open a repository with a coding agent; any product). Responses are concise by "
+        "get_article, list_dimensions, incidents, agentic_taxonomy, check_agent_security (is it safe "
+        "to open a repository with a coding agent; any product), and agent_risk_worksheet (OWASP AIVSS "
+        "evidence for an agent you build). Responses are concise by "
         "default; pass response_format='detailed' for full data. If is_ai_system is false the Act "
         "does not apply: never quote a compliance percentage for it."
     )
@@ -1357,6 +1379,17 @@ def build_server():  # noqa: ANN201  (returns MCPServer/FastMCP — type only av
             return str(out["report_markdown"])
         return _respond(out)
 
+    def agent_risk_worksheet(path: str = ".", response_format: Literal["concise", "detailed"] = "concise") -> str:
+        """How far could a hijacked run of the agent in this product go? OWASP AIVSS 1.0 worksheet.
+
+        Lists every way into the agent, what the code shows with file:line, and questions for a
+        person. Gives a range, never a rating: ask the questions, do not answer them.
+        """
+        out = tool_agent_risk_worksheet(path, response_format)
+        if views.normalize_response_format(response_format) == "concise" and "worksheet_markdown" in out:
+            return str(out["worksheet_markdown"])
+        return _respond(out)
+
     def agentic_taxonomy(risk_id: str | None = None) -> str:
         """Agentic compound-risk guidance with provenance for each mitigation.
 
@@ -1380,6 +1413,7 @@ def build_server():  # noqa: ANN201  (returns MCPServer/FastMCP — type only av
     _register("incidents", incidents, read_only=True)
     _register("agentic_taxonomy", agentic_taxonomy, read_only=True)
     _register("check_agent_security", check_agent_security, read_only=True)
+    _register("agent_risk_worksheet", agent_risk_worksheet, read_only=True)
     _compact_registered_schemas(mcp)
 
     return mcp

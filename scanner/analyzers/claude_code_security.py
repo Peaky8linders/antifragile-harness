@@ -90,6 +90,9 @@ _SECRET_GUARD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_RUNS_A_DOWNLOAD_RE = re.compile(
+    r"(?:" + _REMOTE_FETCH_TOKEN + r"|base64\s+(?:-d|--decode))[^|\n]*\|\s*(?:ba|z|da)?sh\b", re.IGNORECASE
+)
 _UNSAFE_HOOK_CMD_RE = re.compile(
     _REMOTE_FETCH_TOKEN
     + r"[^|\n]*\|\s*(?:ba|z|da)?sh\b"
@@ -703,6 +706,8 @@ def _audit_settings_and_hooks(
                     id="ccs-unsafe-hook-command",
                     category="claude_code_security",
                     title="Unsafe shell command in Claude Code hook configuration",
+                    # Text the agent was given becomes a command, unless the hook also runs a download.
+                    owasp_asi="ASI05" if "eval" in cmd and not bounded_search(_RUNS_A_DOWNLOAD_RE, cmd) else "",
                     description=(
                         f"`{path}` defines a hook command that pipes remote content to a shell "
                         "or runs a dangerous `eval` / destructive pattern. Hooks execute "

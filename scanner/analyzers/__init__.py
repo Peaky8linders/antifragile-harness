@@ -193,11 +193,11 @@ def _apply_default_taxonomy_tags(findings: list[Finding]) -> list[Finding]:
 
 
 def _apply_owasp_labels(results: list[AnalyzerResult]) -> None:
-    """Name the OWASP agentic risk each gap is about."""
+    """Name the OWASP agentic risk each gap is about. A label the analyzer set itself stays."""
     agents = next((r.metadata.get("agents", "") for r in results if r.analyzer_id == "agent_cascade"), "")
     for result in results:
         for f in result.findings:
-            if f.compliance_impact == "gap":
+            if f.compliance_impact == "gap" and not f.owasp_asi:
                 f.owasp_asi = asi_for_finding(f.id, agents)
 
 

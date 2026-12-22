@@ -133,15 +133,22 @@ _NOT_PRODUCT_RE = re.compile(r"(?:^|/)(?:mocks?|__mocks__|e2e|cypress|\.?storybo
 # Too common to connect a request in one file with an address in another.
 _EVERYDAY_NAMES = frozenset({"url", "uri", "href", "link", "endpoint", "path", "target", "address", "base", "host", "site", "page", "value"})
 
-# A file without one of these words cannot hold any of the above.
-_WORTH_READING_RE = re.compile(
-    r"openai|anthropic|claude_agent|cohere|mistral|groq|gemini|genai|generative|google\.adk|google/adk|vertexai|ollama|litellm"
-    r"|langchain|langgraph|llama_?index|bedrock|huggingface|xenova|together|fireworks|openrouter|perplexity|deepseek|cerebras"
-    r"|x\.ai|xai_sdk|ai-sdk|mastra|chainlit|crewai|agno|smolagents|strands|haystack|dspy|instructor|replicate|pydantic_ai"
-    r"|semantic_kernel|ai-inference|ai\.inference|aiplatform|ai[.-]gateway|gateway\.ai|11434|genkit|copilotkit|web-llm|vapi"
-    r"|elevenlabs|@cf/|chat|completions|\bagents\b|['\":/]ai(?:[/@]|['\"])",
-    re.IGNORECASE,
+# A file without one of these words cannot hold any of the above. Substrings, not one
+# pattern: sixty alternatives without case took 14 of the 25 seconds of a large project.
+_WORTH_READING = (
+    "openai", "anthropic", "claude_agent", "cohere", "mistral", "groq", "gemini", "genai", "generative", "google.adk", "google/adk",
+    "vertexai", "ollama", "litellm", "langchain", "langgraph", "llama_index", "llamaindex", "bedrock", "huggingface", "xenova", "together",
+    "fireworks", "openrouter", "perplexity", "deepseek", "cerebras", "x.ai", "xai_sdk", "ai-sdk", "mastra", "chainlit", "crewai", "agno",
+    "smolagents", "strands", "haystack", "dspy", "instructor", "replicate", "pydantic_ai", "semantic_kernel", "ai-inference", "ai.inference",
+    "aiplatform", "ai-gateway", "ai.gateway", "gateway.ai", "11434", "genkit", "copilotkit", "web-llm", "vapi", "elevenlabs", "@cf/", "chat",
+    "completions",
 )
+_WORTH_READING_RE = re.compile(r"\bagents\b|['\":/]ai(?:[/@]|['\"])")
+
+
+def _worth_reading(content: str) -> bool:
+    low = content.lower()
+    return any(word in low for word in _WORTH_READING) or bool(_WORTH_READING_RE.search(low))
 
 
 @dataclass
@@ -787,14 +794,14 @@ def model_access(ctx: AnalyzerContext) -> ModelAccess:
         if low.rpartition("/")[2] == "package.json":
             _read_dependencies(path, content, finds)
         elif low.endswith(".py"):
-            tree = _cached_ast(ctx, path, content) if _WORTH_READING_RE.search(content) else None
+            tree = _cached_ast(ctx, path, content) if _worth_reading(content) else None
             if tree is not None:
                 try:
                     _PyFile(path, tree, finds, own_modules).read()
                 except RecursionError:  # a tree built to be deep; the other files still count
                     continue
         elif low.endswith(JS_EXTENSIONS) and len(content) <= _MAX_SOURCE_CHARS:  # a larger file is a bundle
-            if _WORTH_READING_RE.search(content) or _CHAT_ROUTE_FILE_RE.search(path):
+            if _worth_reading(content) or _CHAT_ROUTE_FILE_RE.search(path):
                 _JsFile(path, content, finds).read()
     # No reader for these languages: a library or an address in the code, comments aside, is taken as a use.
     for pattern in (_OTHER_LIBRARY, _MODEL_HOST + r"|:11434\b|/chat/completions\b"):

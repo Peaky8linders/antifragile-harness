@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — how bad would it be if somebody hijacked your agent?
+
+`/agent-risk` prepares a worksheet for OWASP AIVSS 1.0, published on 22 December 2026. AIVSS raises the
+CVSS score of a weakness when a model decides what runs next.
+
+- **What your code shows.** Every way into an agent in Python, TypeScript or JavaScript, and a value only
+  where a line shows it: who can steer it, what it remembers, which agents act on it, whether it can change
+  what judges it, and how its MCP servers are started.
+- **What only you can answer.** One question for everything else, asked once. The new `agent-risk-rating`
+  skill goes through them with you, and through the CVSS vector for an agent.
+- **Nothing is passed over.** A place that looks like an agent but cannot be followed is named, next to
+  the ones that were.
+- **A range, never a rating.** An open question counts as the worst it could be, and a person confirms the
+  values. `--agent-risk-drafts FOLDER` writes files for OWASP's calculator with the CVSS vector left empty,
+  and never replaces a file that is already there.
+- **Where:** `/agent-risk`, the MCP tool `agent_risk_worksheet`, and `antifragile-scan PATH --agent-risk`.
+  It changes nothing in the EU AI Act scan.
+
 ### Added — which OWASP agentic risk a finding is about
 
 Gaps about an AI agent, its tools or its settings now name their entry in OWASP's Top 10 for
@@ -29,12 +47,24 @@ label OWASP AIVSS 1.0 asks for on every finding.
   MCP server has no agent loop and gets neither.
 - **`agentops` or Semantic Kernel next to one agent** no longer reads as an unmonitored swarm.
 - **A limit written as `max_turns`, `request_limit` or `stepCountIs`** is recognised.
+- **Agents that meet are found by what the code does.** Two agents count as working together when one gets
+  the other's answer, is its tool, or is another step of the same graph. A crew of one is one agent, and
+  two agents of which an `if` picks one never meet.
+- **A counted loop is a step limit.** `for _ in range(8)` around the model call and its tools ends the run.
+  The same loop around a single call only retries it and still does not count.
+- **A hook that evaluates text it is given** is labelled ASI05 (unexpected code execution), one that
+  downloads a program stays ASI04.
 - **A pinned version is not control over an MCP server's tools.** It fixes which program runs, not what
   that program may do. It still counts for the supply chain, and no longer for tool governance, so that
   score can drop when a project has nothing else.
 
 Your exceptions, saved baselines and code scanning alerts keep working for the renamed gaps, also when
 one agent later becomes several.
+
+### Faster
+
+- **Large projects:** looking for files that may use a model is about seven times faster, with the same
+  result. On a project of 4,200 files that saves over ten seconds per scan.
 
 ## [0.21.2] - 2026-12-22
 

@@ -70,9 +70,9 @@ Here is the brief for a small demo support chatbot (an OpenAI-backed FastAPI end
 ## Under the hood
 
 **One repo, three ways to run it:**
-1. A **Claude Code plugin** — **14 slash commands** (`/ai-act-quickstart`, `/ai-act-scan`, `/ai-act-security-review`, `/ai-act-scan-fix`, `/ai-act-article`, `/ai-act-incidents`, `/ai-act-ask`, `/ai-act-graph`, `/ai-act-cross-framework`, `/ai-act-dossier`, `/ai-act-settings`, `/ai-act-feedback`, `/cra-scan`, `/agent-security`) backed by **16 skills**. Semantic depth comes from **your own Claude Code session** — your existing subscription, no API key, no wrapper.
+1. A **Claude Code plugin** — **15 slash commands** (`/ai-act-quickstart`, `/ai-act-scan`, `/ai-act-security-review`, `/ai-act-scan-fix`, `/ai-act-article`, `/ai-act-incidents`, `/ai-act-ask`, `/ai-act-graph`, `/ai-act-cross-framework`, `/ai-act-dossier`, `/ai-act-settings`, `/ai-act-feedback`, `/cra-scan`, `/agent-security`, `/agent-risk`) backed by **17 skills**. Semantic depth comes from **your own Claude Code session** — your existing subscription, no API key, no wrapper.
 2. A **Python library & CLI** (`from scanner import scan_project` / `antifragile-scan`) — **25 deterministic analyzers** (including `mcp_toolchain`, `claude_code_security`, and AST-gated Art. 50 transparency), operator-role inference, incident grounding, offline SARIF 2.1.0, local baselines, autonomous startup/regulatory fix loop, deterministic precision/recall/F1 meta-benchmark, and a **versioned 12-framework projection** (including OJ-cited **EN 18286:2026** CEN/CENELEC JTC 21 QMS).
-3. An **MCP server** (`antifragile-scan-mcp`) — **14 hardened MCP tools** over stdio (or behind your own authenticated Streamable HTTP proxy), with validated paths, symlink/traversal guards, `openWorldHint=False`, destructive-action annotations, and stdout hygiene.
+3. An **MCP server** (`antifragile-scan-mcp`) — **15 hardened MCP tools** over stdio (or behind your own authenticated Streamable HTTP proxy), with validated paths, symlink/traversal guards, `openWorldHint=False`, destructive-action annotations, and stdout hygiene.
 
 Every finding is **grounded twice**: in the regulation text (article + paragraph citations, EUR-Lex verbatim) and in **real-world incidents** — a vendored, reviewed-tier subset of the open [GenAI & Agentic AI Security Incidents dataset](https://huggingface.co/datasets/emmanuelgjr/genai-incidents) (CC-BY-4.0, mapped to OWASP LLM Top 10 2025, OWASP Agentic Top 10, NIST AI RMF, MITRE ATLAS). A gap stops being "you have no prompt-injection defence" and becomes "…and here are the documented incidents where exactly that gap was exploited, with the published mitigations."
 
@@ -174,8 +174,8 @@ The scanner never calls an LLM headlessly. When you want more than deterministic
 
 ## Install
 
-**Claude Code plugin (`antifragile-harness`)**: the 14 commands, 16 skills and the
-14-tool MCP server. It needs [uv](https://docs.astral.sh/uv/) on your `PATH`, which it uses to
+**Claude Code plugin (`antifragile-harness`)**: the 15 commands, 17 skills and the
+15-tool MCP server. It needs [uv](https://docs.astral.sh/uv/) on your `PATH`, which it uses to
 start the engine bundled in its own files, so there is no separate engine install. Install uv
 once, unless `uv --version` already works:
 
@@ -227,7 +227,7 @@ until `/mcp` shows it connected.
 
 ### Gemini CLI, Antigravity, Codex, Copilot and Cursor
 
-The same repository carries a manifest for each of these agents. All of them get the 16 skills
+The same repository carries a manifest for each of these agents. All of them get the 17 skills
 and the MCP server; the slash commands are Claude Code's. Each needs uv, as above.
 
 ```bash
@@ -247,8 +247,8 @@ import the repository.
 
 What has been tried, as of December 2026:
 
-- **Codex** (CLI 0.162.0, Windows): installed from a local copy of this repository. All 16 skills
-  load, and the MCP server connects with its 14 tools.
+- **Codex** (CLI 0.162.0, Windows): installed from a local copy of this repository. The 16 skills
+  it had then loaded, and the MCP server connected with its 14 tools.
 - **Antigravity** (app 2.42.0, Windows): the app finds the plugin and turns it on. It was not signed
   in, so the skills and the MCP server have not been confirmed.
 - **Gemini CLI, Copilot, VS Code, Cursor and Grok Build**: checked against each vendor's
@@ -278,7 +278,7 @@ Working on the engine itself? See [CONTRIBUTING.md](CONTRIBUTING.md). With its d
 install active, this repository's own [`.mcp.json`](.mcp.json) runs `antifragile-scan-mcp` from
 your environment.
 
-**14 MCP Tools:** `founder_triage` (start here), `scan_project`, `project_cross_framework`, `ingest_security_reports` (Claude Code Security, SARIF, Claude Compliance API), `remediation_loop`, `export_sarif`, `generate_dossier`, `generate_visual_graph`, `regulatory_applicability`, `get_article`, `list_dimensions`, `incidents`, `agentic_taxonomy`, `check_agent_security` (is it safe to open a repository with a coding agent; any product). Responses are **concise by default** (scores, top gaps with file:line, a plain-English brief); pass `response_format="detailed"` for full data, and page large scans with `area`, `limit` and `offset`.
+**15 MCP Tools:** `founder_triage` (start here), `scan_project`, `project_cross_framework`, `ingest_security_reports` (Claude Code Security, SARIF, Claude Compliance API), `remediation_loop`, `export_sarif`, `generate_dossier`, `generate_visual_graph`, `regulatory_applicability`, `get_article`, `list_dimensions`, `incidents`, `agentic_taxonomy`, `check_agent_security` (is it safe to open a repository with a coding agent; any product), `agent_risk_worksheet` (OWASP AIVSS evidence for an agent you build). Responses are **concise by default** (scores, top gaps with file:line, a plain-English brief); pass `response_format="detailed"` for full data, and page large scans with `area`, `limit` and `offset`.
 
 `scan_project` also returns `agentic_recommendations`: the compound-risk taxonomy mitigations and evidence for the agentic risk axes the scan detected, each tagged `act_required` (with the EU AI Act provision) or `paper_suggested` (with the paper line). `agentic_taxonomy` browses that catalogue directly, optionally filtered to one risk axis.
 
@@ -286,7 +286,7 @@ your environment.
 
 ## Usage
 
-**Claude Code:** `/ai-act-quickstart ./my-app` · `/ai-act-scan ./my-app` · `/ai-act-security-review` · `/ai-act-scan-fix --startup --top 3` · `/ai-act-article art50` · `/ai-act-incidents art15` · `/ai-act-ask "…"` · `/ai-act-graph` · `/ai-act-cross-framework` · `/ai-act-dossier` · `/ai-act-settings` · `/ai-act-feedback` · `/cra-scan`
+**Claude Code:** `/ai-act-quickstart ./my-app` · `/ai-act-scan ./my-app` · `/ai-act-security-review` · `/ai-act-scan-fix --startup --top 3` · `/ai-act-article art50` · `/ai-act-incidents art15` · `/ai-act-ask "…"` · `/ai-act-graph` · `/ai-act-cross-framework` · `/ai-act-dossier` · `/ai-act-settings` · `/ai-act-feedback` · `/cra-scan` · `/agent-security` · `/agent-risk`
 
 **Python:**
 
@@ -326,7 +326,7 @@ Pin the action to a release tag or a commit in your own pipeline. Inputs: `path`
 
 ## Plans
 
-Scanning, the founder brief, every report and all 14 MCP tools are free and open source. Three
+Scanning, the founder brief, every report and all 15 MCP tools are free and open source. Three
 plans differ only in what the **fix actions** do for you:
 
 | | Free | Pro | Team |
@@ -409,6 +409,25 @@ In 2026 several worms spread through coding agents by committing the same start-
 - **Not checked, on every run:** other branches, settings in your home folder, settings on the code host, what a remote MCP server does today, and the product's own code.
 
 It reads files only. It starts nothing it reads, and names any file it could not read. Text from a scanned file appears in the report only as a file path or a short name without spaces, so a planted sentence is never read back to the agent reading the report. Settings a repository cannot change for you (Gemini CLI's folder trust, for example) are not reported. The `coding-agent-security` skill has safe defaults per agent and what to do after a hit.
+
+## How bad would it be if somebody hijacked your agent?
+
+`/agent-risk` (MCP: `agent_risk_worksheet`; CLI: `antifragile-scan ./my-app --agent-risk --markdown`) prepares a worksheet for [OWASP AIVSS 1.0](https://aivss.owasp.org/), published on 22 December 2026. AIVSS takes the CVSS score of a weakness and raises it when a model decides what runs next: how far, depends on who can steer the agent, what it remembers, which other agents act on it, whether it can cheat its own checks, and how free its tools are.
+
+The worksheet does the part that code can answer. For Python, TypeScript and JavaScript it lists every way into an agent (a route, a bot, a command, a job), follows the calls to it, and names a value only where a line shows it:
+
+```
+1. `POST /chat`, `app/api.py:6`, Effect Class A1 to A2
+   `AIVSS:1.0/LC:D/CP:X/AP:X/RH:X/ES:X`
+   - Who can steer it, LC:D. Text from a request goes to this agent, which picks the tools. `app/api.py:7`
+```
+
+- **Everything else is a question**, asked once: "Does anything this agent writes come back in a later turn or session?" The `agent-risk-rating` skill goes through them with you.
+- **A range, never a rating.** An open question counts as the worst it could be. OWASP asks for a person to confirm the values before a score is published, and the CVSS vector belongs to a weakness, so you write that part.
+- **Files for OWASP's calculator.** `--agent-risk-drafts FOLDER` writes one per path in OWASP's input format. A file that is already there is kept, so your answers are never overwritten.
+- **No agent, no rating.** If a model only writes text and nothing it says picks the next step, the worksheet says that AIVSS does not apply, and why. Something that looks like an agent but cannot be followed is always named, never passed over.
+
+**What it does not do:** find the weakness, see tools or prompts set in a dashboard, or prove that something is absent. It reads names and calls, not every flow of data: an agent that a dependency container builds can show up without its route. It is separate from the EU AI Act scan and changes none of its results. This project is not affiliated with OWASP.
 
 ## Review coverage across repositories
 

@@ -391,6 +391,25 @@ def _run_review_coverage(args: argparse.Namespace, path: Path) -> int:
     return 0
 
 
+def _run_agent_risk(args: argparse.Namespace, path: Path) -> int:
+    """``--agent-risk``: the agent half of an OWASP AIVSS 1.0 rating. No agent is an answer, not an error."""
+    from scanner.agent_risk import agent_risk, format_agent_risk, write_drafts
+
+    try:
+        report = agent_risk(path)
+        if args.agent_risk_drafts:
+            written, kept = write_drafts(report, Path(args.agent_risk_drafts))
+            for target in written:
+                print(f"wrote {target}", file=sys.stderr)
+            for target in kept:
+                print(f"kept {target}: it is already there and may be filled in", file=sys.stderr)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(format_agent_risk(report) if args.markdown else report.model_dump_json(indent=2))
+    return 0
+
+
 def _run_agent_security(args: argparse.Namespace, path: Path) -> int:
     """``--agent-security``: what opening these repositories with a coding agent could run."""
     from scanner.agent_security import agent_security, format_agent_security
@@ -665,6 +684,19 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--agent-risk",
+        action="store_true",
+        help=(
+            "Prepare an OWASP AIVSS 1.0 worksheet for the agents in PATH: every way into an agent, what the code shows "
+            "with the line, and what a person still has to answer. Gives a range, never a rating. Add --markdown."
+        ),
+    )
+    parser.add_argument(
+        "--agent-risk-drafts",
+        metavar="DIR",
+        help="With --agent-risk: also write one input file per path for OWASP's calculator. Existing files are kept.",
+    )
+    parser.add_argument(
         "--license",
         action="store_true",
         help="Show the license in effect on this machine (plan, licensee, expiry). Checked offline.",
@@ -804,6 +836,13 @@ def main(argv: list[str] | None = None) -> int:
     # Coding agent security: its own report, for any product, AI or not.
     if args.agent_security:
         return _run_agent_security(args, path)
+
+    # Agent risk: the worksheet for OWASP AIVSS, outside the EU AI Act scan and its scores.
+    if args.agent_risk:
+        return _run_agent_risk(args, path)
+    if args.agent_risk_drafts:
+        print("error: --agent-risk-drafts needs --agent-risk", file=sys.stderr)
+        return 2
 
     # Cyber Resilience Act check: its own report, never the EU AI Act scan.
     if args.cra:
