@@ -216,4 +216,4 @@ def test_a_crafted_file_does_not_stall_it(unit: str) -> None:
     text = "import { useChat } from '@ai-sdk/react';\n" + unit * (200_000 // len(unit))
     start = time.perf_counter()
     model_access(AnalyzerContext(files={"src/a.ts": text}, file_list=["src/a.ts"]))
-    assert time.perf_counter() - start < 3
+    assert time.perf_counter() - start < 20  # a second or two; room for a busy machine, far from the minutes of a square

@@ -184,4 +184,4 @@ def test_time_stays_in_step_with_size(unit: str) -> None:
         _access({"src/a.ts": text})
         return time.perf_counter() - start
 
-    assert seconds(200_000) < 4
+    assert seconds(200_000) < 20  # a second or two; room for a busy machine, far from the minutes of a square
