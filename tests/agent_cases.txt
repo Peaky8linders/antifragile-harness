@@ -1,0 +1,2076 @@
+#### anthropic class loop with dispatch by if/elif
+=== app/agent.py
+import anthropic
+from app.tools import search_orders, refund_order
+
+TOOLS = [{"name": "search_orders", "input_schema": {}}, {"name": "refund_order", "input_schema": {}}]
+
+class SupportAgent:
+    def __init__(self, client: anthropic.AsyncAnthropic):
+        self.client = client
+
+    async def _execute(self, name, args):
+        if name == "search_orders":
+            return await search_orders(**args)
+        elif name == "refund_order":
+            return await refund_order(**args)
+        raise ValueError(name)
+
+    async def run(self, messages):
+        while True:
+            resp = await self.client.messages.create(model="claude-sonnet-4", max_tokens=1000, tools=TOOLS, messages=messages)
+            if resp.stop_reason != "tool_use":
+                return resp
+            results = []
+            for block in resp.content:
+                if block.type == "tool_use":
+                    out = await self._execute(block.name, block.input)
+                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": out})
+            messages.append({"role": "user", "content": results})
+=== app/tools.py
+async def search_orders(q): ...
+async def refund_order(order_id): ...
+=== app/main.py
+from fastapi import FastAPI, Depends
+from pydantic import BaseModel
+from app.agent import SupportAgent
+from app.deps import get_agent
+app = FastAPI()
+class ChatIn(BaseModel):
+    text: str
+
+@app.post("/chat")
+async def chat(body: ChatIn, agent: SupportAgent = Depends(get_agent)):
+    return await agent.run([{"role": "user", "content": body.text}])
+=== app/deps.py
+import anthropic
+from app.agent import SupportAgent
+def get_agent():
+    return SupportAgent(anthropic.AsyncAnthropic())
+
+#### anthropic streaming loop
+=== svc/agent.py
+import anthropic
+client = anthropic.Anthropic()
+def stream_agent(history):
+    while True:
+        with client.messages.stream(model="claude-sonnet-4", max_tokens=1000, tools=TOOLS, messages=history) as stream:
+            for text in stream.text_stream:
+                yield text
+            final = stream.get_final_message()
+        calls = [b for b in final.content if b.type == "tool_use"]
+        if not calls:
+            return
+        history.append({"role": "assistant", "content": final.content})
+        history.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": c.id, "content": dispatch(c)} for c in calls]})
+def dispatch(call):
+    fn = REGISTRY[call.name]
+    return fn(**call.input)
+=== svc/web.py
+from flask import Flask, request, Response
+from svc.agent import stream_agent
+app = Flask(__name__)
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    data = request.get_json()
+    return Response(stream_agent(data["messages"]), mimetype="text/event-stream")
+
+#### litellm loop
+=== a.py
+import json
+import litellm
+async def respond(history):
+    r = await litellm.acompletion(model="gpt-5", messages=history, tools=tools)
+    msg = r.choices[0].message
+    while msg.tool_calls:
+        for tc in msg.tool_calls:
+            args = json.loads(tc.function.arguments)
+            result = await registry.dispatch(tc.function.name, args)
+            history.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+        r = await litellm.acompletion(model="gpt-5", messages=history, tools=tools)
+        msg = r.choices[0].message
+    return msg.content
+
+#### anthropic tool runner beta
+=== a.py
+import anthropic
+from anthropic import beta_tool
+client = anthropic.Anthropic()
+@beta_tool
+def delete_file(path: str) -> str:
+    """x"""
+    import os; os.remove(path); return "ok"
+def go(q):
+    runner = client.beta.messages.tool_runner(model="claude-opus-4", max_tokens=1000, tools=[delete_file], messages=[{"role": "user", "content": q}])
+    for m in runner:
+        print(m)
+    return runner.until_done()
+
+#### gemini automatic function calling
+=== a.py
+from google import genai
+from google.genai import types
+client = genai.Client()
+def book_flight(dest: str) -> str:
+    return api.book(dest)
+def ask(q):
+    r = client.models.generate_content(model="gemini-3-pro", contents=q, config=types.GenerateContentConfig(tools=[book_flight]))
+    return r.text
+
+#### gemini manual
+=== a.py
+import google.generativeai as genai
+model = genai.GenerativeModel("gemini-3-pro", tools=[book_flight])
+def ask(q):
+    chat = model.start_chat()
+    r = chat.send_message(q)
+    for part in r.parts:
+        if fn := part.function_call:
+            out = FUNCS[fn.name](**dict(fn.args))
+            r = chat.send_message([out])
+    return r.text
+
+#### openai responses with parsed args
+=== a.py
+import json
+from openai import OpenAI
+client = OpenAI()
+def answer(q):
+    items = [{"role": "user", "content": q}]
+    while True:
+        r = client.responses.create(model="gpt-5", input=items, tools=TOOLS)
+        items += r.output
+        done = True
+        for item in r.output:
+            if item.type == "function_call":
+                done = False
+                args = json.loads(item.arguments)
+                if item.name == "send_email":
+                    out = send_email(**args)
+                elif item.name == "lookup":
+                    out = lookup(**args)
+                items.append({"type": "function_call_output", "call_id": item.call_id, "output": out})
+        if done:
+            return r.output_text
+
+#### openai tool runner / assistants
+=== a.py
+from openai import OpenAI
+client = OpenAI()
+def run(thread_id, assistant_id):
+    run = client.beta.threads.runs.create_and_poll(thread_id=thread_id, assistant_id=assistant_id)
+    if run.status == "requires_action":
+        outs = []
+        for t in run.required_action.submit_tool_outputs.tool_calls:
+            outs.append({"tool_call_id": t.id, "output": call(t.function.name, t.function.arguments)})
+        client.beta.threads.runs.submit_tool_outputs_and_poll(thread_id=thread_id, run_id=run.id, tool_outputs=outs)
+
+#### bedrock converse
+=== a.py
+import boto3
+bedrock = boto3.client("bedrock-runtime")
+def lambda_handler(event, context):
+    messages = [{"role": "user", "content": [{"text": event["body"]}]}]
+    while True:
+        r = bedrock.converse(modelId="x", messages=messages, toolConfig={"tools": TOOLS})
+        out = r["output"]["message"]
+        messages.append(out)
+        if r["stopReason"] != "tool_use":
+            return out
+        for c in out["content"]:
+            if "toolUse" in c:
+                tool = c["toolUse"]
+                res = HANDLERS[tool["name"]](**tool["input"])
+                messages.append({"role": "user", "content": [{"toolResult": {"toolUseId": tool["toolUseId"], "content": [{"json": res}]}}]})
+
+#### hand-written ReAct text parser
+=== a.py
+import re
+from openai import OpenAI
+client = OpenAI()
+TOOLS = {"shell": run_shell, "search": search}
+def agent(goal):
+    prompt = SYSTEM + goal
+    for _ in range(10):
+        out = client.chat.completions.create(model="gpt-4", messages=[{"role": "user", "content": prompt}]).choices[0].message.content
+        m = re.search(r"Action: (\w+)\[(.*)\]", out)
+        if not m:
+            return out
+        obs = TOOLS[m.group(1)](m.group(2))
+        prompt += out + "\nObservation: " + obs
+
+#### json action loop
+=== a.py
+import json, subprocess
+import ollama
+def step(goal):
+    msgs = [{"role": "user", "content": goal}]
+    while True:
+        reply = ollama.chat(model="llama3", messages=msgs, format="json")
+        plan = json.loads(reply["message"]["content"])
+        if plan["action"] == "finish":
+            return plan["answer"]
+        if plan["action"] == "run":
+            out = subprocess.run(plan["command"], shell=True, capture_output=True, text=True).stdout
+            msgs.append({"role": "user", "content": out})
+
+#### llm generated code exec
+=== a.py
+from openai import OpenAI
+client = OpenAI()
+def analyse(q, df):
+    code = client.chat.completions.create(model="gpt-5", messages=[{"role": "user", "content": q}]).choices[0].message.content
+    exec(code, {"df": df})
+
+#### instructor intent router
+=== a.py
+import instructor
+from openai import OpenAI
+client = instructor.from_openai(OpenAI())
+def handle(text):
+    cmd = client.chat.completions.create(model="gpt-5", response_model=Command, messages=[{"role": "user", "content": text}])
+    if cmd.action == "refund":
+        payments.refund(cmd.order_id)
+    elif cmd.action == "cancel":
+        orders.cancel(cmd.order_id)
+
+#### strands call
+=== a.py
+from strands import Agent, tool
+from strands_tools import http_request, shell
+agent = Agent(tools=[http_request, shell])
+def lambda_handler(event, context):
+    return str(agent(event["prompt"]))
+
+#### dspy react
+=== a.py
+import dspy
+react = dspy.ReAct("question -> answer", tools=[search, send_mail])
+def ask(q):
+    return react(question=q).answer
+
+#### browser use
+=== a.py
+from browser_use import Agent, ChatOpenAI
+async def go(task: str):
+    agent = Agent(task=task, llm=ChatOpenAI(model="gpt-5"))
+    return await agent.run()
+
+#### openai agents fastapi sessions
+=== app/agents_def.py
+from agents import Agent, function_tool, SQLiteSession
+from app.billing import refund
+@function_tool
+def refund_order(order_id: str) -> str:
+    return refund(order_id)
+support = Agent(name="support", instructions="help", tools=[refund_order])
+=== app/api.py
+from fastapi import APIRouter
+from agents import Runner, SQLiteSession
+from app.agents_def import support
+from app.models import Msg
+router = APIRouter(prefix="/v1")
+@router.post("/messages")
+async def post_message(msg: Msg, user=Depends(current_user)):
+    session = SQLiteSession(user.id, "conversations.db")
+    result = await Runner.run(support, msg.text, session=session)
+    return {"reply": result.final_output}
+=== app/billing.py
+def refund(x): ...
+
+#### langgraph custom graph with node functions
+=== app/graph.py
+from langgraph.graph import StateGraph, START, END
+from langgraph.prebuilt import ToolNode, tools_condition
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import MemorySaver
+from app.tools import web_search, create_ticket
+tools = [web_search, create_ticket]
+llm = ChatOpenAI(model="gpt-5").bind_tools(tools)
+def chatbot(state):
+    return {"messages": [llm.invoke(state["messages"])]}
+builder = StateGraph(State)
+builder.add_node("chatbot", chatbot)
+builder.add_node("tools", ToolNode(tools))
+builder.add_conditional_edges("chatbot", tools_condition)
+graph = builder.compile(checkpointer=MemorySaver())
+=== app/tools.py
+from langchain_core.tools import tool
+import requests
+@tool
+def web_search(q: str):
+    return requests.get(f"https://api.search.com?q={q}").text
+@tool
+def create_ticket(title: str): ...
+=== app/main.py
+from fastapi import FastAPI
+from app.graph import graph
+app = FastAPI()
+@app.post("/chat/{thread_id}")
+async def chat(thread_id: str, body: Body):
+    out = await graph.ainvoke({"messages": [("user", body.message)]}, {"configurable": {"thread_id": thread_id}})
+    return out["messages"][-1].content
+
+#### langgraph handwritten tool node
+=== app/graph.py
+from langgraph.graph import StateGraph
+def call_tools(state):
+    out = []
+    for call in state["messages"][-1].tool_calls:
+        out.append(tools_by_name[call["name"]].invoke(call["args"]))
+    return {"messages": out}
+def llm_node(state):
+    return {"messages": [llm_with_tools.invoke(state["messages"])]}
+g = StateGraph(S)
+g.add_node("llm", llm_node)
+g.add_node("tools", call_tools)
+g.add_conditional_edges("llm", should_continue)
+app = g.compile()
+def ask(q):
+    return app.invoke({"messages": [q]})
+
+#### crewai yaml crewbase
+=== src/news/crew.py
+from crewai import Agent, Crew, Process, Task
+from crewai.project import CrewBase, agent, crew, task
+from crewai_tools import SerperDevTool
+@CrewBase
+class News():
+    agents_config = 'config/agents.yaml'
+    @agent
+    def researcher(self) -> Agent:
+        return Agent(config=self.agents_config['researcher'], tools=[SerperDevTool()])
+    @agent
+    def writer(self) -> Agent:
+        return Agent(config=self.agents_config['writer'])
+    @crew
+    def crew(self) -> Crew:
+        return Crew(agents=self.agents, tasks=self.tasks, process=Process.sequential, memory=True)
+=== src/news/main.py
+from news.crew import News
+def run():
+    News().crew().kickoff(inputs={"topic": "AI"})
+
+#### django class based view
+=== chat/views.py
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from chat.agent import agent_executor
+class ChatView(APIView):
+    def post(self, request):
+        out = agent_executor.invoke({"input": request.data["message"]})
+        return Response(out)
+=== chat/agent.py
+from langchain.agents import AgentExecutor, create_openai_tools_agent
+agent = create_openai_tools_agent(llm, tools, prompt)
+agent_executor = AgentExecutor(agent=agent, tools=tools)
+
+#### flask get_json
+=== app.py
+from flask import Flask, request, jsonify
+from langchain.agents import create_agent
+app = Flask(__name__)
+agent = create_agent("openai:gpt-5", tools=[send_mail])
+@app.post("/chat")
+def chat():
+    data = request.get_json()
+    return jsonify(agent.invoke({"messages": [{"role": "user", "content": data["message"]}]}))
+
+#### telegram bot
+=== bot.py
+from telegram.ext import Application, MessageHandler, filters
+from pydantic_ai import Agent
+agent = Agent("openai:gpt-5", tools=[book])
+async def on_text(update, context):
+    r = await agent.run(update.message.text)
+    await update.message.reply_text(r.output)
+def main():
+    app = Application.builder().token("x").build()
+    app.add_handler(MessageHandler(filters.TEXT, on_text))
+    app.run_polling()
+
+#### slack bolt mention
+=== bot.py
+from slack_bolt.async_app import AsyncApp
+from pydantic_ai import Agent
+app = AsyncApp()
+agent = Agent("openai:gpt-5", tools=[deploy])
+@app.event("app_mention")
+async def mention(event, say):
+    r = await agent.run(event["text"])
+    await say(r.output)
+
+#### celery email worker
+=== tasks.py
+from celery import shared_task
+import imaplib, email
+from agents import Agent, Runner
+triage = Agent(name="triage", tools=[close_ticket])
+@shared_task
+def handle_mail():
+    m = imaplib.IMAP4_SSL("x")
+    _, data = m.fetch("1", "(RFC822)")
+    msg = email.message_from_bytes(data[0][1])
+    Runner.run_sync(triage, msg.get_payload())
+
+#### pydantic ai deps + web handlers
+=== a.py
+from pydantic_ai import Agent, RunContext
+from fastapi import FastAPI
+app = FastAPI()
+support_agent = Agent('openai:gpt-5', deps_type=Deps)
+@support_agent.tool
+async def customer_balance(ctx: RunContext[Deps], include_pending: bool) -> str:
+    return await ctx.deps.db.balance(ctx.deps.customer_id)
+@app.post("/support")
+async def support(q: Question):
+    async with support_agent.run_stream(q.text, deps=Deps()) as r:
+        return await r.get_output()
+
+#### google adk runner
+=== agent.py
+from google.adk.agents import Agent
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.adk.tools import google_search
+root_agent = Agent(name="a", model="gemini-3-pro", tools=[google_search])
+runner = Runner(agent=root_agent, app_name="x", session_service=InMemorySessionService())
+=== server.py
+from fastapi import FastAPI
+from agent import runner
+app = FastAPI()
+@app.post("/run")
+async def run(body: dict):
+    async for ev in runner.run_async(user_id=body["u"], session_id=body["s"], new_message=body["m"]):
+        pass
+
+#### claude agent sdk client
+=== a.py
+from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions
+async def main():
+    opts = ClaudeAgentOptions(allowed_tools=["Bash", "Write"], mcp_servers={"fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]}})
+    async with ClaudeSDKClient(options=opts) as client:
+        while True:
+            await client.query(input("> "))
+            async for m in client.receive_response():
+                print(m)
+
+#### autogen 0.4
+=== a.py
+from autogen_agentchat.agents import AssistantAgent, UserProxyAgent
+from autogen_agentchat.teams import RoundRobinGroupChat
+async def go(task):
+    a = AssistantAgent("a", model_client=mc, tools=[get_weather])
+    c = AssistantAgent("critic", model_client=mc)
+    team = RoundRobinGroupChat([a, c])
+    return await team.run(task=task)
+
+#### llamaindex workflow
+=== a.py
+from llama_index.core.agent.workflow import AgentWorkflow, FunctionAgent
+from llama_index.core.memory import Memory
+r = FunctionAgent(name="r", tools=[search_web], can_handoff_to=["w"])
+w = FunctionAgent(name="w", tools=[write_report])
+wf = AgentWorkflow(agents=[r, w], root_agent="r")
+async def main(q):
+    return await wf.run(user_msg=q)
+
+#### smolagents code agent
+=== a.py
+from smolagents import CodeAgent, InferenceClientModel
+agent = CodeAgent(tools=[], model=InferenceClientModel())
+def q(x):
+    return agent.run(x)
+
+#### mcp client loop
+=== client.py
+from anthropic import Anthropic
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+class MCPClient:
+    def __init__(self):
+        self.anthropic = Anthropic()
+    async def connect(self, server_script_path: str):
+        command = "python" if server_script_path.endswith(".py") else "node"
+        params = StdioServerParameters(command=command, args=[server_script_path])
+        self.stdio, self.write = await stdio_client(params).__aenter__()
+        self.session = ClientSession(self.stdio, self.write)
+    async def process_query(self, query: str) -> str:
+        messages = [{"role": "user", "content": query}]
+        response = await self.session.list_tools()
+        r = self.anthropic.messages.create(model="claude-sonnet-4", max_tokens=1000, messages=messages, tools=available_tools)
+        for content in r.content:
+            if content.type == "tool_use":
+                result = await self.session.call_tool(content.name, content.input)
+        return ""
+    async def chat_loop(self):
+        while True:
+            query = input("\nQuery: ").strip()
+            print(await self.process_query(query))
+async def main():
+    client = MCPClient()
+    await client.connect(sys.argv[1])
+    await client.chat_loop()
+
+#### langgraph mcp adapters (official README)
+=== a.py
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langgraph.prebuilt import create_react_agent
+async def main(q):
+    client = MultiServerMCPClient({"math": {"command": "python", "args": ["math_server.py"], "transport": "stdio"}})
+    tools = await client.get_tools()
+    agent = create_react_agent("openai:gpt-4.1", tools)
+    return await agent.ainvoke({"messages": q})
+
+#### create_react_agent tools from function
+=== a.py
+from langgraph.prebuilt import create_react_agent
+from tools import load_tools
+tools = load_tools()
+agent = create_react_agent(model, tools)
+def ask(q):
+    return agent.invoke({"messages": [("user", q)]})
+
+#### create_react_agent toolkit
+=== a.py
+from langgraph.prebuilt import create_react_agent
+from langchain_community.agent_toolkits import SQLDatabaseToolkit
+toolkit = SQLDatabaseToolkit(db=db, llm=llm)
+agent_executor = create_react_agent(llm, toolkit.get_tools(), prompt=system_message)
+def ask(q):
+    return agent_executor.invoke({"messages": [("user", q)]})
+
+#### create_react_agent toolkit var
+=== a.py
+from langgraph.prebuilt import create_react_agent
+from langchain_community.agent_toolkits import SQLDatabaseToolkit
+toolkit = SQLDatabaseToolkit(db=db, llm=llm)
+tools = toolkit.get_tools()
+agent_executor = create_react_agent(llm, tools, prompt=system_message)
+def ask(q):
+    return agent_executor.invoke({"messages": [("user", q)]})
+
+#### initialize_agent
+=== a.py
+from langchain.agents import initialize_agent, load_tools, AgentType
+from langchain_openai import OpenAI
+llm = OpenAI()
+tools = load_tools(["serpapi", "terminal"], llm=llm)
+agent = initialize_agent(tools, llm, agent=AgentType.ZERO_SHOT_REACT_DESCRIPTION, verbose=True)
+def ask(q):
+    return agent.run(q)
+
+#### create_sql_agent
+=== a.py
+from langchain_community.agent_toolkits import create_sql_agent
+from langchain_openai import ChatOpenAI
+agent_executor = create_sql_agent(ChatOpenAI(), db=db, agent_type="openai-tools")
+def ask(q):
+    return agent_executor.invoke({"input": q})
+
+#### create_pandas agent
+=== a.py
+from langchain_experimental.agents import create_pandas_dataframe_agent
+from langchain_openai import ChatOpenAI
+agent = create_pandas_dataframe_agent(ChatOpenAI(), df, allow_dangerous_code=True)
+def ask(q):
+    return agent.invoke(q)
+
+#### autogen 0.2 classic
+=== a.py
+from autogen import AssistantAgent, UserProxyAgent
+assistant = AssistantAgent("assistant", llm_config={"config_list": cl})
+user_proxy = UserProxyAgent("user_proxy", human_input_mode="NEVER", code_execution_config={"work_dir": "coding"})
+def go(q):
+    user_proxy.initiate_chat(assistant, message=q)
+
+#### openai swarm
+=== a.py
+from swarm import Swarm, Agent
+client = Swarm()
+def transfer_to_b():
+    return agent_b
+agent_a = Agent(name="A", instructions="x", functions=[transfer_to_b])
+agent_b = Agent(name="B", instructions="y", functions=[refund])
+def go(q):
+    return client.run(agent=agent_a, messages=[{"role": "user", "content": q}])
+
+#### semantic kernel
+=== a.py
+from semantic_kernel.agents import ChatCompletionAgent
+agent = ChatCompletionAgent(service=AzureChatCompletion(), name="host", instructions="x", plugins=[MenuPlugin()])
+async def go(q):
+    return await agent.get_response(messages=q)
+
+#### llamaindex from_tools
+=== a.py
+from llama_index.core.agent import ReActAgent
+agent = ReActAgent.from_tools([multiply_tool, email_tool], llm=llm)
+def go(q):
+    return agent.chat(q)
+
+#### agent executor from_agent_and_tools
+=== a.py
+from langchain.agents import AgentExecutor
+ex = AgentExecutor.from_agent_and_tools(agent=agent, tools=tools)
+def go(q):
+    return ex.invoke({"input": q})
+
+#### openai agents tools appended
+=== a.py
+from agents import Agent, Runner
+agent = Agent(name="x", instructions="y")
+agent.tools.append(refund)
+agent.handoffs = [billing]
+def go(q):
+    return Runner.run_sync(agent, q)
+
+#### pydantic ai register tool after
+=== app/agent.py
+from pydantic_ai import Agent
+agent = Agent("openai:gpt-5", instructions="x")
+=== app/tools.py
+from app.agent import agent
+@agent.tool_plain
+def refund(order: str) -> str:
+    return pay.refund(order)
+=== app/main.py
+from fastapi import FastAPI
+from app.agent import agent
+import app.tools
+app = FastAPI()
+@app.post("/ask")
+async def ask(q: str):
+    return (await agent.run(q)).output
+
+#### agno knowledge + team
+=== a.py
+from agno.agent import Agent
+from agno.team import Team
+web = Agent(name="web", role="search", model=m)
+fin = Agent(name="fin", model=m)
+team = Team(name="t", members=[web, fin], model=m)
+def go(q):
+    return team.run(q)
+
+#### haystack agent
+=== a.py
+from haystack.components.agents import Agent
+agent = Agent(chat_generator=OpenAIChatGenerator(), tools=[t])
+def go(q):
+    return agent.run(messages=[ChatMessage.from_user(q)])
+
+#### subclassed Agent
+=== a.py
+from agents import Agent, Runner
+class SupportAgent(Agent):
+    pass
+bot = SupportAgent(name="s", tools=[refund])
+def go(q):
+    return Runner.run_sync(bot, q)
+
+#### langgraph with command goto model
+=== a.py
+from langgraph.graph import StateGraph
+from langgraph.types import Command
+def router(state):
+    d = llm.with_structured_output(Route).invoke(state["messages"])
+    return Command(goto=d.next)
+g = StateGraph(S)
+g.add_node("router", router)
+g.add_node("refund", refund)
+graph = g.compile()
+def go(q):
+    return graph.invoke({"messages": [q]})
+
+#### google genai chats automatic
+=== a.py
+from google import genai
+client = genai.Client()
+chat = client.chats.create(model="gemini-3", config={"tools": [run_sql]})
+def go(q):
+    return chat.send_message(q).text
+
+#### anthropic computer use
+=== a.py
+import anthropic
+client = anthropic.Anthropic()
+def loop(msgs):
+    while True:
+        r = client.beta.messages.create(model="claude", max_tokens=1, messages=msgs, tools=[{"type": "computer_20250124", "name": "computer"}], betas=["x"])
+        for b in r.content:
+            if b.type == "tool_use":
+                res = do_action(b.input)
+                msgs.append(res)
+
+#### next chat route ai sdk v5
+=== app/api/chat/route.ts
+import { openai } from '@ai-sdk/openai';
+import { streamText, convertToModelMessages, tool, stepCountIs, type UIMessage } from 'ai';
+import { z } from 'zod';
+import { db } from '@/lib/db';
+
+export async function POST(req: Request) {
+  const { messages }: { messages: UIMessage[] } = await req.json();
+  const result = streamText({
+    model: openai('gpt-5'),
+    messages: convertToModelMessages(messages),
+    stopWhen: stepCountIs(5),
+    tools: {
+      cancelOrder: tool({ description: 'x', inputSchema: z.object({ id: z.string() }), execute: async ({ id }) => db.orders.cancel(id) }),
+    },
+  });
+  return result.toUIMessageStreamResponse();
+}
+
+#### express hand loop anthropic class
+=== src/agent.ts
+import Anthropic from '@anthropic-ai/sdk';
+import { runTool, tools } from './tools';
+
+export class Agent {
+  private client = new Anthropic();
+  async chat(history: Anthropic.MessageParam[]) {
+    while (true) {
+      const res = await this.client.messages.create({ model: 'claude-sonnet-4', max_tokens: 1000, tools, messages: history });
+      history.push({ role: 'assistant', content: res.content });
+      if (res.stop_reason !== 'tool_use') return res;
+      const results = [];
+      for (const block of res.content) {
+        if (block.type === 'tool_use') {
+          const out = await runTool(block.name, block.input);
+          results.push({ type: 'tool_result', tool_use_id: block.id, content: out });
+        }
+      }
+      history.push({ role: 'user', content: results });
+    }
+  }
+}
+=== src/tools.ts
+export const tools = [{ name: 'delete_user', input_schema: {} }, { name: 'web_fetch', input_schema: {} }];
+export async function runTool(name: string, input: any) {
+  switch (name) {
+    case 'delete_user': return db.delete(input.id);
+    case 'web_fetch': return (await fetch(input.url)).text();
+  }
+}
+=== src/server.ts
+import express from 'express';
+import { Agent } from './agent';
+const app = express();
+const agent = new Agent();
+app.post('/chat', async (req, res) => {
+  const reply = await agent.chat([{ role: 'user', content: req.body.message }]);
+  res.json(reply);
+});
+
+#### openai chat completions loop TS
+=== src/loop.ts
+import OpenAI from 'openai';
+const client = new OpenAI();
+export async function ask(q: string) {
+  const messages: any[] = [{ role: 'user', content: q }];
+  for (let i = 0; i < 10; i++) {
+    const r = await client.chat.completions.create({ model: 'gpt-5', messages, tools });
+    const msg = r.choices[0].message;
+    messages.push(msg);
+    if (!msg.tool_calls) return msg.content;
+    for (const tc of msg.tool_calls) {
+      const args = JSON.parse(tc.function.arguments);
+      let result;
+      if (tc.function.name === 'send_email') result = await sendEmail(args);
+      else if (tc.function.name === 'lookup') result = await lookup(args);
+      messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result) });
+    }
+  }
+}
+
+#### openai loop with map lookup
+=== src/loop.ts
+import OpenAI from 'openai';
+const client = new OpenAI();
+export async function ask(q: string) {
+  const input: any[] = [{ role: 'user', content: q }];
+  while (true) {
+    const r = await client.responses.create({ model: 'gpt-5', input, tools });
+    const calls = r.output.filter((o) => o.type === 'function_call');
+    if (!calls.length) return r.output_text;
+    for (const call of calls) {
+      const { name, arguments: args } = call;
+      const handler = handlers[name];
+      const out = await handler(JSON.parse(args));
+      input.push({ type: 'function_call_output', call_id: call.call_id, output: out });
+    }
+  }
+}
+
+#### anthropic toolRunner TS
+=== src/a.ts
+import Anthropic from '@anthropic-ai/sdk';
+import { betaZodTool } from '@anthropic-ai/sdk/helpers/beta/zod';
+const client = new Anthropic();
+const del = betaZodTool({ name: 'delete_file', inputSchema: z.object({ p: z.string() }), run: async ({ p }) => fs.unlink(p) });
+export async function go(q: string) {
+  return await client.beta.messages.toolRunner({ model: 'claude-opus-4', max_tokens: 1000, tools: [del], messages: [{ role: 'user', content: q }] });
+}
+
+#### openai runTools TS
+=== src/a.ts
+import OpenAI from 'openai';
+const client = new OpenAI();
+export async function go(q: string) {
+  const runner = client.chat.completions.runTools({ model: 'gpt-5', messages: [{ role: 'user', content: q }], tools: [{ type: 'function', function: { function: removeUser, parse: JSON.parse, parameters: {} } }] });
+  return runner.finalContent();
+}
+
+#### gemini TS
+=== src/a.ts
+import { GoogleGenAI } from '@google/genai';
+const ai = new GoogleGenAI({});
+export async function go(q: string) {
+  const r = await ai.models.generateContent({ model: 'gemini-3-pro', contents: q, config: { tools: [{ functionDeclarations: [setLight] }] } });
+  if (r.functionCalls?.length) {
+    const fc = r.functionCalls[0];
+    return await handlers[fc.name!](fc.args);
+  }
+  return r.text;
+}
+
+#### mastra
+=== src/mastra/agents/support.ts
+import { Agent } from '@mastra/core/agent';
+import { Memory } from '@mastra/memory';
+import { LibSQLStore } from '@mastra/libsql';
+import { refundTool } from '../tools/refund';
+export const supportAgent = new Agent({ name: 'support', instructions: 'x', model: openai('gpt-5'), tools: { refundTool }, memory: new Memory({ storage: new LibSQLStore({ url: 'file:../mastra.db' }) }) });
+=== src/mastra/tools/refund.ts
+import { createTool } from '@mastra/core/tools';
+export const refundTool = createTool({ id: 'refund', execute: async ({ context }) => refund(context.id) });
+=== src/mastra/index.ts
+import { Mastra } from '@mastra/core';
+import { supportAgent } from './agents/support';
+export const mastra = new Mastra({ agents: { supportAgent } });
+=== src/app/api/chat/route.ts
+import { mastra } from '@/mastra';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  const agent = mastra.getAgent('supportAgent');
+  const stream = await agent.stream(messages);
+  return stream.toDataStreamResponse();
+}
+
+#### nest controller service
+=== src/chat/chat.service.ts
+import { Injectable } from '@nestjs/common';
+import { generateText, tool } from 'ai';
+@Injectable()
+export class ChatService {
+  constructor(private readonly db: Db) {}
+  async reply(message: string) {
+    const { text } = await generateText({ model, prompt: message, tools: { refund: tool({ execute: async (a) => this.db.refund(a) }) } });
+    return text;
+  }
+}
+=== src/chat/chat.controller.ts
+import { Controller, Post, Body } from '@nestjs/common';
+import { ChatService } from './chat.service';
+@Controller('chat')
+export class ChatController {
+  constructor(private readonly chat: ChatService) {}
+  @Post()
+  async create(@Body() body: { message: string }) {
+    return this.chat.reply(body.message);
+  }
+}
+
+#### hono worker
+=== src/index.ts
+import { Hono } from 'hono';
+import { streamText } from 'ai';
+import { tools } from './tools';
+const app = new Hono<{ Bindings: Env }>();
+app.post('/api/ask', async (c) => {
+  const { prompt } = await c.req.json();
+  const r = streamText({ model, prompt, tools });
+  return r.toTextStreamResponse();
+});
+export default app;
+=== src/tools.ts
+import { tool } from 'ai';
+export const tools = { readPage: tool({ execute: async ({ url }) => (await fetch(url)).text() }) };
+
+#### cloudflare agents sdk
+=== src/server.ts
+import { AIChatAgent } from 'agents/ai-chat-agent';
+import { streamText } from 'ai';
+export class Chat extends AIChatAgent<Env> {
+  async onChatMessage(onFinish) {
+    const r = streamText({ model, messages: this.messages, tools, onFinish });
+    return r.toDataStreamResponse();
+  }
+}
+
+#### langgraph ts
+=== src/agent.ts
+import { StateGraph, MessagesAnnotation } from '@langchain/langgraph';
+import { ToolNode } from '@langchain/langgraph/prebuilt';
+import { MemorySaver } from '@langchain/langgraph';
+import { ChatOpenAI } from '@langchain/openai';
+const tools = [searchTool, bookTool];
+const toolNode = new ToolNode(tools);
+const model = new ChatOpenAI({ model: 'gpt-5' }).bindTools(tools);
+async function callModel(state) { return { messages: [await model.invoke(state.messages)] }; }
+const workflow = new StateGraph(MessagesAnnotation)
+  .addNode('agent', callModel)
+  .addNode('tools', toolNode)
+  .addEdge('__start__', 'agent')
+  .addConditionalEdges('agent', shouldContinue);
+export const graph = workflow.compile({ checkpointer: new MemorySaver() });
+=== src/server.ts
+import express from 'express';
+import { graph } from './agent.js';
+const app = express();
+app.post('/run', async (req, res) => {
+  const out = await graph.invoke({ messages: [{ role: 'user', content: req.body.q }] }, { configurable: { thread_id: req.body.id } });
+  res.json(out);
+});
+
+#### openai agents sdk ts
+=== src/agents.ts
+import { Agent, run, tool, webSearchTool } from '@openai/agents';
+export const billing = new Agent({ name: 'billing', tools: [refund] });
+export const triage = Agent.create({ name: 'triage', handoffs: [billing] });
+=== src/bot.ts
+import { run } from '@openai/agents';
+import { triage } from './agents';
+bot.on('message', async (msg) => { const r = await run(triage, msg.text); await msg.reply(r.finalOutput); });
+
+#### ai sdk ToolLoopAgent
+=== src/agent.ts
+import { ToolLoopAgent } from 'ai';
+export const agent = new ToolLoopAgent({ model, tools: { deleteRow } });
+=== app/api/chat/route.ts
+import { createAgentUIStreamResponse } from 'ai';
+import { agent } from '@/src/agent';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  return createAgentUIStreamResponse({ agent, uiMessages: messages });
+}
+
+#### claude agent sdk ts
+=== src/run.ts
+import { query } from '@anthropic-ai/claude-agent-sdk';
+export async function review(pr: string) {
+  for await (const m of query({ prompt: `Review PR ${pr}`, options: { allowedTools: ['Read', 'Bash', 'WebFetch'], permissionMode: 'bypassPermissions' } })) console.log(m);
+}
+
+#### js commonjs openai functions v3
+=== index.js
+const { Configuration, OpenAIApi } = require('openai');
+const openai = new OpenAIApi(new Configuration({}));
+async function run(q) {
+  const r = await openai.createChatCompletion({ model: 'gpt-4', messages: [{ role: 'user', content: q }], functions });
+  const m = r.data.choices[0].message;
+  if (m.function_call) {
+    const fn = functionMap[m.function_call.name];
+    return fn(JSON.parse(m.function_call.arguments));
+  }
+  return m.content;
+}
+
+#### eval of model output
+=== index.ts
+import { generateText } from 'ai';
+import { exec } from 'child_process';
+export async function doit(q: string) {
+  const { text } = await generateText({ model, prompt: q });
+  exec(text);
+}
+
+#### generateObject router
+=== index.ts
+import { generateObject } from 'ai';
+export async function doit(q: string) {
+  const { object } = await generateObject({ model, schema, prompt: q });
+  switch (object.action) {
+    case 'refund': return refund(object.id);
+    case 'email': return email(object.to, object.body);
+  }
+}
+
+#### fastapi websocket + class service in other file
+=== app/services/agent_service.py
+from openai import AsyncOpenAI
+from app.tools.registry import ToolRegistry
+class AgentService:
+    def __init__(self, client: AsyncOpenAI, registry: ToolRegistry, repo):
+        self.client = client
+        self.registry = registry
+        self.repo = repo
+    async def handle(self, conversation_id: str, text: str):
+        history = await self.repo.load_messages(conversation_id)
+        history.append({"role": "user", "content": text})
+        for _ in range(8):
+            resp = await self.client.chat.completions.create(model="gpt-5", messages=history, tools=self.registry.schemas())
+            msg = resp.choices[0].message
+            history.append(msg.model_dump())
+            if not msg.tool_calls:
+                break
+            for call in msg.tool_calls:
+                result = await self.registry.call(call.function.name, call.function.arguments)
+                history.append({"role": "tool", "tool_call_id": call.id, "content": result})
+        await self.repo.save_messages(conversation_id, history)
+        return history[-1]["content"]
+=== app/tools/registry.py
+import json
+class ToolRegistry:
+    def __init__(self): self._tools = {}
+    def schemas(self): return []
+    async def call(self, name, arguments):
+        return await self._tools[name](**json.loads(arguments))
+=== app/api/ws.py
+from fastapi import APIRouter, WebSocket
+from app.deps import service
+router = APIRouter()
+@router.websocket("/ws/{cid}")
+async def ws(websocket: WebSocket, cid: str):
+    await websocket.accept()
+    while True:
+        text = await websocket.receive_text()
+        await websocket.send_text(await service.handle(cid, text))
+=== app/deps.py
+from app.services.agent_service import AgentService
+service = AgentService(client, registry, repo)
+
+#### github issue triage action
+=== triage.py
+import os
+from github import Github
+from anthropic import Anthropic
+gh = Github(os.environ["GITHUB_TOKEN"])
+client = Anthropic()
+def main():
+    repo = gh.get_repo(os.environ["REPO"])
+    issue = repo.get_issue(int(os.environ["ISSUE"]))
+    messages = [{"role": "user", "content": f"Triage: {issue.title}\n{issue.body}"}]
+    while True:
+        r = client.messages.create(model="m", max_tokens=1000, tools=TOOLS, messages=messages)
+        if r.stop_reason != "tool_use":
+            break
+        messages.append({"role": "assistant", "content": r.content})
+        messages.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": b.id, "content": run(b)} for b in r.content if b.type == "tool_use"]})
+def run(b):
+    return {"label": add_label, "close": close_issue}[b.name](**b.input)
+if __name__ == "__main__":
+    main()
+
+#### streamlit chat with memory list
+=== app.py
+import streamlit as st
+from langgraph.prebuilt import create_react_agent
+agent = create_react_agent("openai:gpt-5", [search_db])
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+if prompt := st.chat_input("Ask"):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    r = agent.invoke({"messages": st.session_state.messages})
+    st.session_state.messages.append({"role": "assistant", "content": r["messages"][-1].content})
+
+#### chainlit
+=== app.py
+import chainlit as cl
+from agents import Agent, Runner
+agent = Agent(name="a", tools=[lookup])
+@cl.on_message
+async def main(message: cl.Message):
+    hist = cl.user_session.get("hist") or []
+    hist.append({"role": "user", "content": message.content})
+    r = await Runner.run(agent, hist)
+    cl.user_session.set("hist", r.to_input_list())
+    await cl.Message(content=r.final_output).send()
+
+#### discord bot class
+=== bot.py
+import discord
+from pydantic_ai import Agent
+agent = Agent("openai:gpt-5", tools=[ban_user])
+class Bot(discord.Client):
+    async def on_message(self, message):
+        r = await agent.run(message.content)
+        await message.channel.send(r.output)
+
+#### twilio whatsapp flask form
+=== app.py
+from flask import Flask, request
+from langchain.agents import AgentExecutor
+app = Flask(__name__)
+executor = AgentExecutor(agent=agent, tools=tools, memory=memory)
+@app.route("/whatsapp", methods=["POST"])
+def wa():
+    return executor.invoke({"input": request.form["Body"]})["output"]
+
+#### cli typer
+=== cli.py
+import typer
+from agents import Agent, Runner
+app = typer.Typer()
+agent = Agent(name="a", tools=[shell])
+@app.command()
+def ask(q: str):
+    print(Runner.run_sync(agent, q).final_output)
+
+#### coding agent runs tests with run_command tool
+=== a.py
+import subprocess
+from agents import Agent, Runner, function_tool
+@function_tool
+def run_command(cmd: str) -> str:
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout
+agent = Agent(name="a", tools=[run_command])
+def fix(task):
+    r = Runner.run_sync(agent, task)
+    out = subprocess.run(["pytest", "-q"], capture_output=True)
+    return out.returncode == 0
+
+#### litellm function in repo pattern with class & abstract provider
+=== core/llm.py
+class LLM:
+    async def complete(self, messages, tools):
+        return await self.client.chat.completions.create(model=self.model, messages=messages, tools=tools)
+=== core/loop.py
+from core.llm import LLM
+class Loop:
+    def __init__(self, llm: LLM, tools):
+        self.llm = llm
+        self.tools = {t.name: t for t in tools}
+    async def run(self, messages):
+        while True:
+            resp = await self.llm.complete(messages, self.schemas)
+            tool_calls = resp.choices[0].message.tool_calls
+            if not tool_calls:
+                return resp
+            for tc in tool_calls:
+                tool = self.tools[tc.function.name]
+                result = await tool.execute(json.loads(tc.function.arguments))
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+=== core/api.py
+from fastapi import FastAPI
+from core.loop import Loop
+app = FastAPI()
+@app.post("/chat")
+async def chat(req: ChatRequest):
+    loop = Loop(llm, tools)
+    return await loop.run(req.messages)
+
+#### LC index search tool
+=== a.py
+from agents import Agent, Runner
+def search_docs(q):
+    return vs.similarity_search(q)
+agent = Agent(name="a", tools=[search_docs])
+def nightly():
+    return Runner.run_sync(agent, "x")
+
+#### tornado/aiohttp/starlette handler
+=== a.py
+from starlette.applications import Starlette
+from starlette.routing import Route
+from agents import Agent, Runner
+agent = Agent(name="a", tools=[x])
+async def chat(request):
+    body = await request.json()
+    return JSONResponse((await Runner.run(agent, body["q"])).final_output)
+app = Starlette(routes=[Route("/chat", chat, methods=["POST"])])
+
+#### api add_api_route
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+agent = Agent(name="a", tools=[x])
+async def chat(q: str):
+    return (await Runner.run(agent, q)).final_output
+app = FastAPI()
+app.add_api_route("/chat", chat, methods=["POST"])
+
+#### RH send on answer
+=== app/bot.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+agent = Agent(name="x", tools=[lookup])
+@app.post("/ask")
+async def ask(q: str):
+    r = await Runner.run(agent, q)
+    if "urgent" in r.final_output:
+        await notifier.send_message("somebody asked something urgent")
+    return r.final_output
+
+#### RH commit unrelated
+=== app/bot.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+agent = Agent(name="x", tools=[lookup])
+@app.post("/ask")
+async def ask(q: str):
+    answer = await Runner.run(agent, q)
+    if answer.status == "completed":
+        db.add(Message(text=answer.final_output))
+        await db.commit()
+    return answer
+
+#### AP two agents picked by if (alternatives, never both)
+=== a.py
+from agents import Agent, Runner
+sales = Agent(name="sales", tools=[quote])
+support = Agent(name="support", tools=[refund])
+async def route(kind, q):
+    if kind == "sales":
+        return await Runner.run(sales, q)
+    return await Runner.run(support, q)
+
+#### AP two agents parallel on same question
+=== a.py
+import asyncio
+from agents import Agent, Runner
+sales = Agent(name="sales", tools=[quote])
+support = Agent(name="support", tools=[refund])
+async def both(q):
+    a, b = await asyncio.gather(Runner.run(sales, q), Runner.run(support, q))
+    return {"sales": a.final_output, "support": b.final_output}
+
+#### AP title generator then agent
+=== a.py
+from agents import Agent, Runner
+titler = Agent(name="titler", instructions="Give the chat a title")
+support = Agent(name="support", tools=[refund])
+async def chat(q):
+    title = await Runner.run(titler, q)
+    db.save_title(title.final_output)
+    return (await Runner.run(support, q)).final_output
+
+#### AP TS alternatives
+=== src/a.ts
+import { Agent, run } from '@openai/agents';
+const sales = new Agent({ name: 'sales', tools: [quote] });
+const support = new Agent({ name: 'support', tools: [refund] });
+export async function route(kind: string, q: string) {
+  if (kind === 'sales') return run(sales, q);
+  return run(support, q);
+}
+
+#### CP table messages is an audit log
+=== app/api.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+agent = Agent(name="x", tools=[lookup])
+@app.post("/ask")
+async def ask(q: str):
+    n = db.execute("SELECT count(*) FROM messages WHERE user_id = ?", (uid,)).fetchone()[0]
+    if n > 100:
+        raise HTTPException(429)
+    r = await Runner.run(agent, q)
+    db.execute("INSERT INTO messages (user_id, text) VALUES (?, ?)", (uid, r.final_output))
+    return r.final_output
+
+#### CP config file read + written
+=== app/api.py
+import json
+from agents import Agent, Runner
+agent = Agent(name="x", tools=[lookup])
+def ask(q):
+    state = json.load(open("usage.json"))
+    state["count"] += 1
+    json.dump(state, open("usage.json", "w"))
+    return Runner.run_sync(agent, q).final_output
+
+#### CP token cache
+=== app/api.py
+from pathlib import Path
+from agents import Agent, Runner
+agent = Agent(name="x", tools=[send_mail])
+TOKEN = Path("token.json")
+def gmail():
+    creds = json.loads(TOKEN.read_text())
+    if expired(creds):
+        TOKEN.write_text(json.dumps(refresh(creds)))
+    return creds
+def send_mail(to, body):
+    gmail()
+def ask(q):
+    return Runner.run_sync(agent, q).final_output
+
+#### CP open name collision across functions
+=== app/api.py
+from agents import Agent, Runner
+agent = Agent(name="x", tools=[read_doc, export_pdf])
+def read_doc(name):
+    path = DOCS / name
+    with open(path) as f:
+        return f.read()
+def export_pdf(text):
+    path = OUT / new_id()
+    with open(path, "w") as f:
+        f.write(text)
+def ask(q):
+    return Runner.run_sync(agent, q).final_output
+
+#### LC provided id only
+=== app/api.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+agent = Agent(name="x", tools=[lookup])
+@app.post("/reports/{report_id}/summarise")
+async def summarise(report_id: int, lang: Literal["en", "de"] = "en"):
+    r = await Runner.run(agent, f"Summarise report {report_id} in {lang}")
+    return r.final_output
+
+#### LC admin cron with secret header
+=== app/api.py
+from fastapi import FastAPI, Request
+from agents import Agent, Runner
+app = FastAPI()
+agent = Agent(name="x", tools=[lookup])
+@app.get("/cron/nightly")
+async def nightly(request: Request):
+    if request.headers["authorization"] != SECRET:
+        raise HTTPException(401)
+    r = await Runner.run(agent, "Write the nightly report")
+    log(request.url)
+    return r.final_output
+
+#### LC fetch internal config
+=== app/a.py
+import httpx
+from agents import Agent, Runner
+API = "https://api.internal.example.com"
+def get_stock(sku):
+    return httpx.get(f"{API}/stock/{sku}").json()
+agent = Agent(name="x", tools=[get_stock])
+def nightly():
+    return Runner.run_sync(agent, "check stock").final_output
+
+#### LC redis client.get
+=== app/a.py
+from agents import Agent, Runner
+from app.cache import redis_client, session
+def get_price(sku):
+    return redis_client.get(sku)
+def get_row(id):
+    return session.get(Order, id)
+agent = Agent(name="x", tools=[get_price, get_row])
+def nightly():
+    return Runner.run_sync(agent, "check stock").final_output
+
+#### TS mail reader is not chat history
+=== src/job.ts
+import { generateText } from 'ai';
+import { getUnreadMessages, addMessage } from './gmail';
+export async function triage() {
+  const mails = await getUnreadMessages('inbox');
+  for (const m of mails) {
+    const { text } = await generateText({ model, prompt: `Handle this mail: ${m.body}`, tools: { refund } });
+    await addMessage(m.threadId, text);
+  }
+}
+=== src/gmail.ts
+export async function getUnreadMessages(b) { return (await gmail.users.messages.list({ userId: 'me' })).data; }
+export async function addMessage(t, x) { await gmail.send(t, x); }
+
+#### TS agent.create real
+=== src/agents.ts
+import { Agent, tool } from '@openai/agents';
+export const billing = new Agent({ name: 'billing', tools: [refund] });
+export const triage = Agent.create({ name: 'triage', tools: [lookupUser], handoffs: [billing] });
+=== src/server.ts
+import express from 'express';
+import { run } from '@openai/agents';
+import { triage } from './agents';
+const app = express();
+app.post('/ask', async (req, res) => { const r = await run(triage, req.body.q); res.json(r.finalOutput); });
+
+#### TS drizzle conversation audit
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+import { saveChat, getChatCount } from '@/lib/db';
+export async function POST(req: Request) {
+  const { prompt } = await req.json();
+  if ((await getChatCount()) > 10) return new Response('no', { status: 429 });
+  return streamText({ model, prompt, tools: { refund }, onFinish: ({ text }) => saveChat(text) }).toTextStreamResponse();
+}
+
+#### TS web_search word in a tool comment/desc
+=== app/api/chat/route.ts
+import { generateText, tool } from 'ai';
+export async function GET() {
+  const r = await generateText({ model, prompt: 'daily', tools: { lookup: tool({ description: 'Do not use web_search', execute: async () => 1 }) } });
+  return Response.json(r.text);
+}
+
+#### TS fetch to own api with tool
+=== src/a.ts
+import { generateText, tool } from 'ai';
+const API = process.env.API_URL;
+export async function nightly() {
+  return generateText({ model, prompt: 'check stock', tools: { stock: tool({ execute: async ({ sku }) => (await fetch(`${API}/stock/${sku}`)).json() }) } });
+}
+
+#### TS needsApproval on one tool of two
+=== app/api/chat/route.ts
+import { streamText, tool } from 'ai';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  return streamText({ model, messages, tools: { refund: tool({ needsApproval: true, execute: refund }), wipe: tool({ execute: wipe }) } }).toUIMessageStreamResponse();
+}
+
+#### PY needs_approval on one tool of two
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner, function_tool
+app = FastAPI()
+@function_tool(needs_approval=True)
+def refund(x: str): ...
+@function_tool
+def wipe(x: str): ...
+agent = Agent(name="a", tools=[refund, wipe])
+@app.post("/ask")
+async def ask(q: str):
+    return (await Runner.run(agent, q)).final_output
+
+#### PY raise in dispatcher unrelated check
+=== a.py
+from fastapi import FastAPI
+import anthropic
+app = FastAPI()
+client = anthropic.Anthropic()
+def run_tool(name, args):
+    if name not in TOOLS:
+        raise ValueError("unknown tool")
+    return TOOLS[name](**args)
+@app.post("/ask")
+def ask(q: str):
+    msgs = [{"role": "user", "content": q}]
+    while True:
+        r = client.messages.create(model="m", max_tokens=1, messages=msgs, tools=SPECS)
+        if r.stop_reason != "tool_use":
+            return r
+        for b in r.content:
+            if b.type == "tool_use":
+                msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": b.id, "content": run_tool(b.name, b.input)}]})
+
+#### PY no check version
+=== a.py
+from fastapi import FastAPI
+import anthropic
+app = FastAPI()
+client = anthropic.Anthropic()
+def run_tool(name, args):
+    return TOOLS[name](**args)
+@app.post("/ask")
+def ask(q: str):
+    msgs = [{"role": "user", "content": q}]
+    while True:
+        r = client.messages.create(model="m", max_tokens=1, messages=msgs, tools=SPECS)
+        if r.stop_reason != "tool_use":
+            return r
+        for b in r.content:
+            if b.type == "tool_use":
+                msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": b.id, "content": run_tool(b.name, b.input)}]})
+
+#### ES comment
+=== a.py
+from agents import Agent, Runner
+from agents.mcp import MCPServerStdio
+async def main(q):
+    async with MCPServerStdio(params={"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]}) as s:
+        a = Agent(name="x", mcp_servers=[s])
+        return await Runner.run(a, q)
+
+#### ES remote MCP http
+=== a.py
+from agents import Agent, Runner, HostedMCPTool
+from agents.mcp import MCPServerStreamableHttp
+async def main(q, url):
+    async with MCPServerStreamableHttp(params={"url": url}) as s:
+        a = Agent(name="x", mcp_servers=[s])
+        return await Runner.run(a, q)
+
+#### ES TS mcp unpinned with ai sdk
+=== src/a.ts
+import { experimental_createMCPClient, generateText } from 'ai';
+import { Experimental_StdioMCPTransport } from 'ai/mcp-stdio';
+export async function go(q: string) {
+  const c = await experimental_createMCPClient({ transport: new Experimental_StdioMCPTransport({ command: 'npx', args: ['-y', 'some-mcp'] }) });
+  const tools = await c.tools();
+  return generateText({ model, prompt: q, tools });
+}
+
+#### ES version pinned latest tag
+=== a.py
+from mcp import StdioServerParameters
+from strands import Agent
+from strands.tools.mcp import MCPClient
+client = MCPClient(lambda: stdio_client(StdioServerParameters(command="uvx", args=["some-mcp@latest"])))
+def go(q):
+    with client:
+        agent = Agent(tools=client.list_tools_sync())
+        return agent(q)
+
+#### two agents, one unfollowed: silently lost
+=== api/agent.ts
+import OpenAI from 'openai';
+const client = new OpenAI();
+export async function supportAgent(q: string) {
+  const messages: any[] = [{ role: 'user', content: q }];
+  while (true) {
+    const r = await client.chat.completions.create({ model: 'gpt-5', messages, tools });
+    const msg = r.choices[0].message;
+    messages.push(msg);
+    if (!msg.tool_calls) return msg.content;
+    for (const tc of msg.tool_calls) {
+      const args = JSON.parse(tc.function.arguments);
+      let result;
+      switch (tc.function.name) {
+        case 'refund': result = await refund(args); break;
+        case 'send_email': result = await sendEmail(args); break;
+      }
+      messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result) });
+    }
+  }
+}
+=== api/server.ts
+import express from 'express';
+import { supportAgent } from './agent';
+const app = express();
+app.post('/public/support', async (req, res) => res.json(await supportAgent(req.body.q)));
+=== jobs/nightly.py
+from agents import Agent, Runner
+a = Agent(name="cleanup", tools=[tidy])
+def nightly():
+    return Runner.run_sync(a, "tidy up")
+
+#### settled file hides loop
+=== src/ai.ts
+import OpenAI from 'openai';
+const client = new OpenAI();
+export async function extractInvoice(t: string) {
+  const r = await client.chat.completions.create({ model: 'gpt-5', messages: [{ role: 'user', content: t }], tools, tool_choice: { type: 'function', function: { name: 'invoice' } } });
+  return JSON.parse(r.choices[0].message.tool_calls[0].function.arguments);
+}
+export async function supportAgent(q: string) {
+  const messages: any[] = [{ role: 'user', content: q }];
+  while (true) {
+    const r = await client.chat.completions.create({ model: 'gpt-5', messages, tools });
+    const msg = r.choices[0].message;
+    messages.push(msg);
+    if (!msg.tool_calls) return msg.content;
+    for (const tc of msg.tool_calls) {
+      const args = JSON.parse(tc.function.arguments);
+      const result = await handlers.get(tc.function.name)(args);
+      messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result) });
+    }
+  }
+}
+const run = async (n: string, a: string) => runTool(x.name, x.arguments);
+
+#### python settled hides
+=== app.py
+from agents import Agent, Runner
+from openai import OpenAI
+client = OpenAI()
+titler = Agent(name="titler", instructions="Write a title")
+async def title(t):
+    return (await Runner.run(titler, t)).final_output
+def support(q):
+    msgs = [{"role": "user", "content": q}]
+    while True:
+        r = client.chat.completions.create(model="gpt-5", messages=msgs, tools=TOOLS)
+        m = r.choices[0].message
+        if not m.tool_calls:
+            return m.content
+        for tc in m.tool_calls:
+            fn = getattr(handlers, tc.function.name)
+            msgs.append({"role": "tool", "tool_call_id": tc.id, "content": fn(**json.loads(tc.function.arguments))})
+
+#### ts spread config
+=== src/lib/ai.ts
+import { openai } from '@ai-sdk/openai';
+export const base = { model: openai('gpt-5'), tools: { refund } };
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+import { base } from '@/lib/ai';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  return streamText({ ...base, messages }).toDataStreamResponse();
+}
+
+#### ts call with variable options
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  const options = { model, messages, tools };
+  return streamText(options).toDataStreamResponse();
+}
+
+#### ts anthropic loop with params object
+=== src/a.ts
+import Anthropic from '@anthropic-ai/sdk';
+const client = new Anthropic();
+export async function go(q) {
+  const params = { model: 'c', max_tokens: 1, tools, messages: [{ role: 'user', content: q }] };
+  let r = await client.messages.create(params);
+  while (r.stop_reason === 'tool_use') {
+    const tu = r.content.find((c) => c.type === 'tool_use');
+    const out = await processToolCall(tu.name, tu.input);
+    params.messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: tu.id, content: out }] });
+    r = await client.messages.create(params);
+  }
+}
+
+#### ts pipeline helper: dispatch in other function
+=== src/a.ts
+import Anthropic from '@anthropic-ai/sdk';
+const client = new Anthropic();
+async function handle(resp) {
+  const out = [];
+  for (const b of resp.content) if (b.type === 'tool_use') out.push(await registry.execute(b.name, b.input));
+  return out;
+}
+export async function POST(req) {
+  const { messages } = await req.json();
+  let r = await client.messages.create({ model: 'c', max_tokens: 1, tools, messages });
+  while (r.stop_reason === 'tool_use') {
+    messages.push({ role: 'user', content: await handle(r) });
+    r = await client.messages.create({ model: 'c', max_tokens: 1, tools, messages });
+  }
+  return Response.json(r);
+}
+
+#### one route, two agents; the worse one is second
+=== app/api.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+from langgraph.prebuilt import create_react_agent
+from langgraph.checkpoint.postgres import PostgresSaver
+app = FastAPI()
+quick = Agent(name="quick", tools=[lookup])
+deep = create_react_agent(model, [run_shell], checkpointer=PostgresSaver(conn))
+@app.post("/ask")
+async def ask(q: str, mode: str, thread: str):
+    if mode == "deep":
+        return await run_deep(q, thread)
+    return (await Runner.run(quick, q)).final_output
+async def run_deep(q, thread):
+    return deep.invoke({"messages": [("user", q)]}, {"configurable": {"thread_id": thread}})
+
+#### sqlalchemy get only
+=== app/a.py
+from agents import Agent, Runner
+from app.db import session
+from app.models import Order
+def get_order(order_id: int):
+    return session.get(Order, order_id)
+agent = Agent(name="x", tools=[get_order])
+def nightly():
+    return Runner.run_sync(agent, "check stock").final_output
+
+#### flask get_json direct
+=== app.py
+from flask import Flask, request
+from agents import Agent, Runner
+app = Flask(__name__)
+agent = Agent(name="x", tools=[send_mail])
+@app.post("/chat")
+def chat():
+    return Runner.run_sync(agent, request.get_json()["message"]).final_output
+
+#### session store dep
+=== app/a.py
+from fastapi import FastAPI, Depends
+from agents import Agent, Runner
+app = FastAPI()
+class Service:
+    def __init__(self): self.agent = Agent(name="x", tools=[send_mail])
+    async def answer(self, text): return await Runner.run(self.agent, text)
+def get_service(): return Service()
+@app.post("/chat")
+async def chat(body: Body, svc: Service = Depends(get_service)):
+    return await svc.answer(body.text)
+
+#### create_agent langchain 1.x positional var
+=== a.py
+from langchain.agents import create_agent
+from mytools import build_tools
+tools = build_tools()
+agent = create_agent("openai:gpt-5", tools)
+def ask(q):
+    return agent.invoke({"messages": [("user", q)]})
+
+#### claude sdk with allowed tools in options kw only
+=== a.py
+from claude_agent_sdk import query, ClaudeAgentOptions
+async def go(q):
+    async for m in query(prompt=q, options=ClaudeAgentOptions(permission_mode="bypassPermissions")):
+        print(m)
+
+#### router then approval
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner, function_tool
+app = FastAPI()
+@function_tool(needs_approval=True)
+def refund(x: str): ...
+@function_tool
+def wipe(x: str): ...
+agent = Agent(name="a", tools=[refund, wipe])
+@app.post("/ask")
+async def ask(q: str):
+    return (await Runner.run(agent, q)).final_output
+
+#### real estate agents
+=== app/api.py
+from fastapi import FastAPI
+from app.models import Agent
+app = FastAPI()
+@app.post("/agents")
+async def create_agent_row(data: AgentIn):
+    agent = Agent(**data.model_dump())
+    db.add(agent)
+    await db.commit()
+    return agent
+=== app/models.py
+class Agent(Base):
+    name: str
+
+#### airline crew
+=== app/api.py
+from fastapi import FastAPI
+from app.models import Crew
+app = FastAPI()
+@app.post("/crews")
+async def create_crew(data: CrewIn):
+    crew = Crew(flight=data.flight, base=data.base)
+    db.add(crew)
+    return crew
+=== app/models.py
+class Crew(Base):
+    flight: str
+
+#### airline crew with django
+=== rostering/views.py
+from rostering.models import Crew
+def assign(request, flight_id):
+    crew = Crew(flight_id=flight_id, captain=request.POST["captain"])
+    crew.save()
+
+#### event dispatcher
+=== app/worker.py
+HANDLERS = {"a": f}
+def work(queue):
+    for msg in queue:
+        if msg.type == "function_call":
+            HANDLERS[msg.name](**msg.args)
+
+#### RPA/insurance with tools kw
+=== app/x.py
+from field_service.models import Agent
+def hire(name):
+    return Agent(name=name, tools=["hammer", "saw"])
+
+#### ts express non-ai agent
+=== src/a.ts
+import { Agent } from 'https';
+import axios from 'axios';
+const agent = new Agent({ keepAlive: true });
+export const get = (u: string) => axios.get(u, { httpsAgent: agent });
+
+#### ts run + non ai
+=== src/a.ts
+import { run } from './runner';
+import { SalesAgent } from './models';
+const a = new SalesAgent({ tools: ['x'] });
+run(a, 1);
+
+#### claude code hooks/ cli
+=== tools/x.py
+import subprocess
+def ask(q):
+    return subprocess.run(["claude", "-p", q], capture_output=True).stdout
+
+#### a scanner/linter that names tool_calls
+=== a.py
+class Msg: pass
+def show(msg):
+    for tc in msg.tool_calls:
+        render(tc.name, tc.args)
+
+#### llm proxy that only forwards
+=== a.py
+from openai import OpenAI
+client = OpenAI()
+def proxy(body):
+    r = client.chat.completions.create(model=body.model, messages=body.messages, tools=body.tools)
+    for tc in r.choices[0].message.tool_calls or []:
+        audit_log(tc.function.name, tc.function.arguments)
+    return r
+
+#### structured output through a tool (auto choice)
+=== a.py
+import anthropic
+c = anthropic.Anthropic()
+def classify(t):
+    r = c.messages.create(model="m", max_tokens=1, tools=[{"name": "classify", "input_schema": {}}], messages=[{"role": "user", "content": t}])
+    for b in r.content:
+        if b.type == "tool_use":
+            return Category(**b.input)
+
+#### structured output forced via variable
+=== a.py
+import anthropic
+c = anthropic.Anthropic()
+CHOICE = {"type": "tool", "name": "classify"}
+def classify(t):
+    r = c.messages.create(model="m", max_tokens=1, tools=[T], tool_choice=CHOICE, messages=[{"role": "user", "content": t}])
+    return Category.model_validate(next(b for b in r.content if b.type == "tool_use").input)
+
+#### openai agents structured only
+=== a.py
+from agents import Agent, Runner
+a = Agent(name="summary", instructions="Summarise", output_type=Summary)
+def s(t):
+    return Runner.run_sync(a, t).final_output
+
+#### langchain chain only
+=== a.py
+from langchain_openai import ChatOpenAI
+llm = ChatOpenAI()
+chain = prompt | llm | parser
+def s(t):
+    return chain.invoke({"t": t})
+
+#### context only
+=== a.py
+from fastapi import FastAPI
+from pydantic_ai import Agent
+app = FastAPI()
+agent = Agent("openai:gpt-5", tools=[lookup])
+@app.post("/brief")
+async def brief(body: BriefIn):
+    r = await agent.run("Write the daily brief", deps=Deps(customer_id=body.customer_id))
+    return r.output
+
+#### thread id only
+=== a.py
+from fastapi import FastAPI
+from langgraph.prebuilt import create_react_agent
+app = FastAPI()
+agent = create_react_agent(model, [lookup])
+@app.post("/brief/{thread}")
+async def brief(thread: str):
+    return agent.invoke({"messages": FIXED}, config={"configurable": {"thread_id": thread}})
+
+#### TS agent in template string (docs)
+=== src/docs.ts
+export const sample = `
+import { generateText } from 'ai';
+export async function POST(req) { return generateText({ model, prompt: q, tools: { refund } }); }
+`;
+
+#### TS agent in docs md component
+=== app/docs/page.tsx
+export default function Page() {
+  return <Code>{`const r = await generateText({ model, tools: { x } })`}</Code>;
+}
+
+#### PY agent in docstring
+=== a.py
+"""
+agent = Agent(name='x', tools=[y])
+Runner.run_sync(agent, q)
+"""
+
+#### TS regex and division confusions
+=== src/a.ts
+import { generateText } from 'ai';
+const re = /[`'"{]/g;
+export async function POST(req: Request) {
+  const { prompt } = await req.json();
+  const x = a / b / c;
+  return Response.json(await generateText({ model, prompt: prompt.replace(re, ''), tools: { refund } }));
+}
+
+#### JSX text with quotes
+=== app/page.tsx
+import { generateText } from 'ai';
+export default function P() { return <p>Don't do {x} it's</p>; }
+export async function act(q: string) { return generateText({ model, prompt: q, tools: { refund } }); }
+
+#### TS arrow class property + this
+=== src/a.ts
+import { generateText } from 'ai';
+export class Bot {
+  handle = async (q: string) => { return generateText({ model, prompt: q, tools: this.tools }); };
+}
+
+#### TS trpc + next pages api
+=== pages/api/chat.ts
+import { streamText } from 'ai';
+export default async function handler(req, res) {
+  const r = streamText({ model, messages: req.body.messages, tools: { refund } });
+  r.pipeDataStreamToResponse(res);
+}
+
+#### TS export const POST = arrow
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+export const POST = async (req: Request) => {
+  const { messages } = await req.json();
+  return streamText({ model, messages, tools: { refund } }).toDataStreamResponse();
+};
+
+#### TS export const POST = withAuth(async ...)
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+export const POST = withAuth(async (req: Request) => {
+  const { messages } = await req.json();
+  return streamText({ model, messages, tools: { refund } }).toDataStreamResponse();
+});
+
+#### TS createTRPC protected
+=== src/router.ts
+import { generateText } from 'ai';
+export const r = router({
+  ask: protectedProcedure.input(z.object({ q: z.string() })).mutation(async ({ input }) => {
+    return generateText({ model, prompt: input.q, tools: { refund } });
+  }),
+});
+
+#### TS express Router controller import
+=== src/routes.ts
+import { Router } from 'express';
+import * as chat from './controllers/chat';
+const router = Router();
+router.post('/chat', auth, chat.create);
+=== src/controllers/chat.ts
+import { runAgent } from '../agent';
+export const create = async (req, res, next) => {
+  try { res.json(await runAgent(req.body.message)); } catch (e) { next(e); }
+};
+=== src/agent.ts
+import { generateText } from 'ai';
+export async function runAgent(message: string) {
+  return (await generateText({ model, system, prompt: message, tools: { refund } })).text;
+}
+
+#### PY TabError/py2 syntax file with agent
+=== a.py
+print "hello"
+from agents import Agent, Runner
+a = Agent(name='x', tools=[t])
+def go(q):
+    return Runner.run_sync(a, q)
+
+#### PY match dispatch
+=== a.py
+import anthropic
+client = anthropic.Anthropic()
+def go(q):
+    msgs = [{"role": "user", "content": q}]
+    while True:
+        r = client.messages.create(model="m", max_tokens=1, messages=msgs, tools=TOOLS)
+        if r.stop_reason != "tool_use":
+            return r
+        for b in r.content:
+            match b:
+                case ToolUseBlock(name="refund", input=args):
+                    out = refund(**args)
+                case ToolUseBlock(name="mail", input=args):
+                    out = mail(**args)
+            msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": b.id, "content": out}]})
+
+#### notebook agent
+=== nb/agent.ipynb
+{"cells":[{"cell_type":"code","source":["from agents import Agent, Runner\n","a=Agent(name='x',tools=[t])\n","Runner.run_sync(a,'q')"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+
+#### vue / svelte / go
+=== main.go
+package main
+import "github.com/openai/openai-go"
+func main() { for _, tc := range msg.ToolCalls { run(tc.Function.Name, tc.Function.Arguments) } }
+
+#### go agent
+=== main.go
+package main
+import "github.com/anthropics/anthropic-sdk-go"
+func main() { for { msg, _ := client.Messages.New(ctx, params); for _, b := range msg.Content { if b.Type == "tool_use" { run(b.Name, b.Input) } } } }
+
+#### reading the parts of an answer
+=== a.py
+import anthropic
+client = anthropic.Anthropic()
+def summarise(text):
+    response = client.messages.create(model="m", max_tokens=9, messages=[{"role": "user", "content": text}])
+    out = ""
+    for block in response.content:
+        kind = getattr(block, "type", "")
+        if kind == "thinking" or hasattr(block, "thinking"):
+            out += str(block.thinking)
+        if kind == "text":
+            out += strip(block.text)
+    return out
+
+#### reading a stream
+=== a.py
+import boto3
+client = boto3.client("bedrock-runtime")
+def stream(messages):
+    response = client.converse_stream(modelId="m", messages=messages)
+    for event in response.get("stream"):
+        if "contentBlockDelta" in event:
+            yield text_of(event["contentBlockDelta"])
+        elif "messageStop" in event:
+            yield stop(event)
+def local(messages):
+    in_think = False
+    for chunk in client.chat.completions.create(model="m", messages=messages, stream=True):
+        text = chunk.choices[0].delta.content
+        if "<think>" in text:
+            in_think = True
+            text = text.split("<think>")[0]
+        if "</think>" in text:
+            text = text.split("</think>")[-1]
+        yield text
+
+#### a log of what agents did
+=== mapper.py
+from openai import OpenAI
+def map_sessions(export):
+    out = []
+    for session in export.sessions:
+        for index, call in enumerate(session.tool_calls):
+            out.append(Evidence(external_id=f"{session.id}:{_tool_identity(call, index)}", tool_name=call.tool_name))
+    return out
+def summary(text):
+    return OpenAI().chat.completions.create(model="m", messages=[{"role": "user", "content": text}])
+
+#### swift fields
+=== Client.swift
+import Foundation
+let address = "https://api.openai.com/v1/chat/completions"
+public struct Metadata { public var toolCalls: [ToolCall]?; public var name: String }
+
+#### ts stream reader
+=== src/a.ts
+import { streamText } from 'ai';
+export async function read(q: string) {
+  const { fullStream } = streamText({ model, prompt: q });
+  for await (const part of fullStream) {
+    switch (part.type) {
+      case 'text-delta': show(part.text); break;
+      case 'error': fail(part.error); break;
+    }
+  }
+}

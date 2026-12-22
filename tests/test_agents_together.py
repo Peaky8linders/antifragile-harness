@@ -57,6 +57,12 @@ ONE = {
     "two that never meet": RUN + (
         "async def write(q):\n    return await Runner.run(writer, q)\n\nasync def check(q):\n    return await Runner.run(checker, q)\n"
     ),
+    "two of which an if picks one": RUN + (
+        "async def route(kind, q):\n    if kind == 'w':\n        return await Runner.run(writer, q)\n    return await Runner.run(checker, q)\n"
+    ),
+    "two asked the same question": RUN + (
+        "async def both(q):\n    a, b = await asyncio.gather(Runner.run(writer, q), Runner.run(checker, q))\n    return a.final_output, b.final_output\n"
+    ),
     "one run twice": RUN + "async def go(q):\n    r = await Runner.run(writer, q)\n    return await Runner.run(writer, r.final_output)\n",
     "a crew of one": CREW + "Crew(agents=[writer], tasks=t).kickoff()\n",
     "its own tools": PYDANTIC + "@front.tool\ndef add(ctx, a: int) -> int:\n    return a + 1\n\nfront.run_sync('hi')\n",

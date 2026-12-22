@@ -19,10 +19,12 @@ from pydantic import BaseModel, Field
 
 from scanner.aivss import AgenticMetrics, BandRow, band_table, class_range, vector
 from scanner.analyzers._agent_common import label
-from scanner.analyzers._agentic_evidence import AgentPath, agent_paths
+from scanner.analyzers._agent_path_model import JUDGE, LATER_TURN, OTHER_AGENTS, WHO_WRITES, limits
+from scanner.analyzers._agentic_evidence import AgentPath, Evidence, agent_paths
 from scanner.data.aivss_tables import CALCULATOR, NAME, PUBLISHED, SOURCE, VERSION
 
 _REASSESS_AFTER = timedelta(days=30)
+_MAX_PLACES = 10
 _METRICS = {
     "LC": "Who can steer it",
     "CP": "What it remembers",
@@ -30,9 +32,14 @@ _METRICS = {
     "RH": "Cheating its own checks",
     "ES": "How free its tools are",
 }
-# What the code shows is the least that is true. A memory seen in one session may outlast it,
-# the next agent may work for another customer, and somebody may have seen it cheat.
-_AT_LEAST = {("CP", "S"), ("AP", "C"), ("RH", "P")}
+# These values are the least the code shows. Section 6 wants X when the evidence does not settle
+# which of two neighbours applies, so each stays open, with the question that settles it.
+_AT_LEAST = {
+    ("CP", "S"): "Does any of it outlast the session, or reach another user?",
+    ("AP", "C"): "Do these agents work for the same customer, under the same rules?",
+    ("RH", "P"): "Has a person confirmed that it cheated, in runs like production?",
+}
+_QUESTIONS = {"LC": WHO_WRITES, "CP": LATER_TURN, "AP": OTHER_AGENTS, "RH": JUDGE, "ES": limits("its tools")}
 _LOWER = {
     "LC": "Check every tool call in your own code before it runs: may this person do this, to this record? A filter on the text is not enough.",
     "CP": "Do not let the agent read back what it wrote for another user or an earlier session, or clear it in between.",
@@ -44,16 +51,21 @@ NOT_CHECKED = [
     "Whether there is a weakness on these paths. AIVSS rates one: take a gap of the full scan, a test result or a CVE, and write its CVSS v4.0 vector.",
     "What is set outside this repository: hosted agents, tools and prompts in a dashboard, and what the credentials allow.",
     "Whether anybody has seen the agent cheat its checks. That takes test runs a person looked at.",
-    "Code in other languages than Python, TypeScript and JavaScript.",
+    "Code in other languages than Python, TypeScript and JavaScript, notebooks, and files that look generated because of their size.",
 ]
 
 
 class MetricFinding(BaseModel):
-    """One metric of one path: the value with its line, or ``X`` with the question to answer."""
+    """One metric of one path: the value with its line, or ``X`` with the question to answer.
+
+    ``at_least``: the code shows this much, and the question decides whether it is worse.
+    """
 
     metric: str
     value: str
-    note: str
+    at_least: str = ""
+    note: str = ""
+    question: str = ""
     file_path: str = ""
     line: int = 0
 
@@ -75,6 +87,8 @@ class PathRisk(BaseModel):
     class_max: str
     metrics: list[MetricFinding]
     bands: list[BandRow]
+    agent_path: str = ""  # where the agent runs
+    agent_line: int = 0
 
     @property
     def place(self) -> str:
@@ -82,7 +96,14 @@ class PathRisk(BaseModel):
 
     @property
     def shown(self) -> list[MetricFinding]:
-        return [m for m in self.metrics if m.value != "X"]
+        return [m for m in self.metrics if m.note]
+
+
+class NotFollowed(BaseModel):
+    """A place that looks like an agent, without a way that leads to it."""
+
+    file_path: str
+    line: int
 
 
 class AgentRiskReport(BaseModel):
@@ -94,25 +115,31 @@ class AgentRiskReport(BaseModel):
     standard: str = f"{NAME} {VERSION}"
     applies: bool
     reason: str
-    followed: bool = True  # False: an agent framework is used in a way the reader could not follow
     paths: list[PathRisk] = Field(default_factory=list)
+    not_followed: list[NotFollowed] = Field(default_factory=list)
     not_checked: list[str] = Field(default_factory=lambda: list(NOT_CHECKED))
 
 
-def _path_risk(path: AgentPath) -> PathRisk:
-    seen = AgenticMetrics.model_validate({name: e.value for name, e in path.metrics.items()})
-    worst = AgenticMetrics.model_validate({name: "X" if (name, e.value) in _AT_LEAST else e.value for name, e in path.metrics.items()})
-    return PathRisk(
-        path_id=path.path_id, entry=path.entry, file_path=path.file_path, line=path.line, tools=path.tools,
-        vector=vector(seen), class_min=class_range(seen)[0], class_max=class_range(worst)[1],
-        metrics=[MetricFinding(metric=name, value=e.value, note=e.note, file_path=e.file_path, line=e.line) for name, e in path.metrics.items()],
-        bands=[BandRow(band=low.band, low=low.low, high=high.high) for low, high in zip(band_table(seen), band_table(worst), strict=True)],
+def _finding(name: str, evidence: Evidence) -> MetricFinding:
+    if evidence.value == "X":
+        return MetricFinding(metric=name, value="X", question=evidence.note)
+    question = _AT_LEAST.get((name, evidence.value), "")
+    return MetricFinding(
+        metric=name, value="X" if question else evidence.value, at_least=evidence.value if question else "", note=evidence.note, question=question,
+        file_path=evidence.file_path, line=evidence.line,
     )
 
 
-def _most_exposed_first(path: PathRisk) -> tuple:
-    steered = {m.metric: m.value for m in path.metrics}["LC"]
-    return -int(path.class_min[1]), {"D": 0, "I": 1}.get(steered, 2), -len(path.shown), path.file_path, path.line
+def _path_risk(path: AgentPath) -> PathRisk:
+    metrics = [_finding(name, evidence) for name, evidence in path.metrics.items()]
+    settled = AgenticMetrics.model_validate({m.metric: m.value for m in metrics})
+    least = AgenticMetrics.model_validate({m.metric: m.at_least or m.value for m in metrics})
+    return PathRisk(
+        path_id=path.path_id, entry=path.entry, file_path=path.file_path, line=path.line, tools=path.tools, vector=vector(settled),
+        class_min=class_range(least)[0], class_max=class_range(settled)[1], metrics=metrics,
+        bands=[BandRow(band=low.band, low=low.low, high=high.high) for low, high in zip(band_table(least), band_table(settled), strict=True)],
+        agent_path=path.agent[0], agent_line=path.agent[1],
+    )
 
 
 def agent_risk(root: Path | str, *, now: datetime | None = None) -> AgentRiskReport:
@@ -125,8 +152,8 @@ def agent_risk(root: Path | str, *, now: datetime | None = None) -> AgentRiskRep
     measured = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
     return AgentRiskReport(
         measured_at=measured.isoformat(), scanner_version=__version__, root_name=label(root_path.name, "this project"),
-        applies=applicability.applies, reason=applicability.reason, followed=applicability.followed,
-        paths=sorted((_path_risk(path) for path in paths), key=_most_exposed_first),
+        applies=applicability.applies, reason=applicability.reason, paths=[_path_risk(path) for path in paths],
+        not_followed=[NotFollowed(file_path=place.path, line=place.line) for place in applicability.not_followed],
     )
 
 
@@ -150,9 +177,13 @@ def _numbers(numbers: list[int], total: int) -> str:
 
 def _evidence(report: AgentRiskReport) -> list[str]:
     lines: list[str] = []
+    starts = [path.place for path in report.paths]
     for number, path in enumerate(report.paths, start=1):
-        lines += ["", f"{number}. `{path.entry}`, `{path.place}`, Effect Class {_class(path)}", f"   `{path.vector}`"]
-        lines += [f"   - **{_METRICS[m.metric]}, {m.metric}:{m.value}.** {m.note} `{m.place}`" for m in path.shown]
+        agent = f", agent at `{path.agent_path}:{path.agent_line}`" if starts.count(path.place) > 1 else ""  # one route, two agents
+        lines += ["", f"{number}. `{path.entry}`, `{path.place}`{agent}, Effect Class {_class(path)}", f"   `{path.vector}`"]
+        for m in path.shown:
+            value = f"at least {m.metric}:{m.at_least}" if m.at_least else f"{m.metric}:{m.value}"
+            lines.append(f"   - **{_METRICS[m.metric]}, {value}.** {m.note} `{m.place}`")
         if path.tools:
             lines.append(f"   - Tools: {', '.join(f'`{tool}`' for tool in path.tools)}")
         if not path.shown:
@@ -161,12 +192,14 @@ def _evidence(report: AgentRiskReport) -> list[str]:
 
 
 def _questions(report: AgentRiskReport) -> list[str]:
+    if not report.paths:
+        return [f"- **{_METRICS[metric]} ({metric})**: {question}" for metric, question in _QUESTIONS.items()]
     asked: dict[tuple[str, str], list[int]] = {}
     for metric in _METRICS:
         for number, path in enumerate(report.paths, start=1):
             for finding in path.metrics:
-                if finding.metric == metric and finding.value == "X":
-                    asked.setdefault((metric, finding.note), []).append(number)
+                if finding.metric == metric and finding.question:
+                    asked.setdefault((metric, finding.question), []).append(number)
     return [
         f"- **{_METRICS[metric]} ({metric})**{_numbers(numbers, len(report.paths))}: {note}" for (metric, note), numbers in asked.items()
     ]
@@ -176,7 +209,10 @@ def _bands(report: AgentRiskReport) -> list[str]:
     kinds: dict[str, tuple[PathRisk, list[int]]] = {}
     for number, path in enumerate(report.paths, start=1):
         kinds.setdefault(_class(path), (path, []))[1].append(number)
-    lines = ["The range a weakness on these paths gets today. Your answers narrow it."]
+    lines = [
+        "The range a weakness on these paths gets today. Your answers narrow it. The CVSS score is the floor: where it is higher than the table, "
+        "it counts, so an 8.9 stays 8.9.",
+    ]
     for shown, (path, numbers) in kinds.items():
         lines += ["", f"**Effect Class {shown}**{_numbers(numbers, len(report.paths))}", "", "| CVSS v4.0 of the weakness | With the agent |", "|---|---|"]
         for band in path.bands:
@@ -189,33 +225,47 @@ def _bands(report: AgentRiskReport) -> list[str]:
 
 def format_agent_risk(report: AgentRiskReport) -> str:
     """Markdown: the answer first, then evidence, questions, and what the answers would change."""
-    published = datetime.fromisoformat(PUBLISHED)
     lines = [f"# Agent risk worksheet ({report.standard})", "", f"Checked `{report.root_name}` on {_day(datetime.fromisoformat(report.measured_at))}.", ""]
+    not_checked = ["", "## Not checked", "", *(f"- {item}" for item in report.not_checked)]
     if not report.applies:
         lines += [
             f"**{NAME} does not apply.** {report.reason}", "",
             "It rates weaknesses in agents: products where a model decides which tool or step runs next. Rate a weakness here with CVSS alone.",
+            *not_checked,
         ]
         return "\n".join(lines)
     count = len(report.paths)
-    if report.followed:
+    if count:
         lines.append(f"**{count} agent path{'s' if count > 1 else ''} to rate.** {report.reason}")
     else:
-        lines.append(f"**An agent framework is used.** {report.reason}")
+        lines.append(f"**This looks like an agent.** {report.reason}")
     lines += [
         "",
         "This is the agent half of a rating: what your code shows, and what only you can answer. Effect Class A0 leaves the CVSS score of a "
         "weakness as it is, A1 and A2 raise it. Nothing was started or sent anywhere.",
-        "", "## What the code shows", *_evidence(report),
-        "", "## Still open", "", "Answer these and the range gets smaller. If nobody knows, leave it open: open never means safe.", "", *_questions(report),
-        "", "## What it does to a CVSS score", "", *_bands(report),
     ]
+    if count:
+        lines += ["", "## What the code shows", *_evidence(report)]
+    if report.not_followed:
+        lines += [
+            "", "## Not followed", "",
+            "These places look like an agent. If a model's output picks the next step there, answer the five questions for them too. If not, AIVSS "
+            "does not apply to them.", "",
+            *(f"- `{place.file_path}:{place.line}`" for place in report.not_followed[:_MAX_PLACES]),
+        ]
+        if len(report.not_followed) > _MAX_PLACES:
+            lines.append(f"- and {len(report.not_followed) - _MAX_PLACES} more files")
+    questions = _questions(report)
+    if questions:
+        lines += ["", "## Still open", "", "Answer these and the range gets smaller. If nobody knows, leave it open: open never means safe.", "", *questions]
+    if count:
+        lines += ["", "## What it does to a CVSS score", "", *_bands(report)]
     shown = {m.metric for path in report.paths for m in path.shown}
     if shown:
         lines += ["", "## What would lower this", "", *(f"- **{_METRICS[m]} ({m})**: {_LOWER[m]}" for m in _METRICS if m in shown)]
     lines += [
-        "", "## Not checked", "", *(f"- {item}" for item in report.not_checked), "",
-        f"Draft for {report.standard} ({_day(published)}). A person confirms the values and adds the CVSS v4.0 vector at {CALCULATOR}.",
+        *not_checked, "",
+        f"Draft for {report.standard} ({_day(datetime.fromisoformat(PUBLISHED))}). A person confirms the values and adds the CVSS v4.0 vector at {CALCULATOR}.",
     ]
     return "\n".join(lines)
 
@@ -233,18 +283,23 @@ def _risk_category(values: dict[str, str]) -> str:
     return "ASI02"
 
 
+def _rationale(m: MetricFinding) -> str:
+    if m.at_least:
+        return f"At least {m.at_least}: {m.note} Open: {m.question}"
+    return m.note or f"Open: {m.question}"
+
+
 def draft_inputs(report: AgentRiskReport) -> list[dict]:
     """One input for OWASP's calculator per path, with the CVSS vector left for a person to write.
 
     ``aivss-assessment-input-v1.0.json`` wants "unknown" rather than a missing
-    field, and a date to look again whenever a metric is open.
+    field, and a date to look again whenever a metric is open. A place that was
+    not followed gets no draft: a draft states that a model selects the actions.
     """
-    if not report.followed:
-        return []  # a draft states that a model selects the actions, and that was not seen
     again = (datetime.fromisoformat(report.measured_at) + _REASSESS_AFTER).date().isoformat()
     drafts = []
     for path in report.paths:
-        values = {m.metric: m.value for m in path.metrics}
+        values = {m.metric: m.at_least or m.value for m in path.metrics}
         tools = f" Tools named in the code: {', '.join(path.tools)}." if path.tools else ""
         drafts.append({
             "finding_id": f"agent-path-{hashlib.sha256(path.path_id.encode()).hexdigest()[:10]}",
@@ -262,8 +317,7 @@ def draft_inputs(report: AgentRiskReport) -> list[dict]:
                 "evidence_refs": [path.place],
             },
             "metric_evidence": {
-                m.metric: {"rationale": m.note if m.value != "X" else f"Open: {m.note}", "evidence_refs": [m.place or path.place]}
-                for m in path.metrics
+                m.metric: {"rationale": _rationale(m), "evidence_refs": [m.place or path.place]} for m in path.metrics
             },
             "assessed_system": {
                 "agent_name": report.root_name,

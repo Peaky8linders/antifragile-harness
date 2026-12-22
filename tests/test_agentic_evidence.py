@@ -127,9 +127,9 @@ def test_a_skill_folder_is_not_the_product() -> None:
 def test_an_agent_the_reader_cannot_follow_is_not_called_absent() -> None:
     files = {"app/flow.py": "from langgraph.graph import StateGraph\n\ndef build():\n    g = StateGraph(State)\n    g.add_conditional_edges('plan', route)\n    return g.compile()\n"}
     applies, paths = agent_paths(_context({**files, "requirements.txt": "langgraph\n"}))
-    assert applies.applies and [p.entry for p in paths] == ["app/flow.py"]
+    assert applies.applies and paths == []
+    assert [(place.path, place.line) for place in applies.not_followed] == [("app/flow.py", 1)]
     assert "`app/flow.py`" in applies.reason and "could not be followed" in applies.reason
-    assert {e.value for e in paths[0].metrics.values()} == {"X"}
 
 
 def test_an_mcp_client_without_a_model_is_no_agent() -> None:
@@ -187,7 +187,7 @@ FRAMEWORKS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
         "agent = create_react_agent(model, [search_db], checkpointer=InMemorySaver())\n\n@app.post('/ask')\ndef ask(q: str):\n    return agent.invoke({'messages': [('user', q)]})\n"
     )), {"LC": "D", "CP": "S"}),
     "pydantic ai, delegation": (_py(ROUTE + (
-        "from pydantic_ai import Agent\nfront = Agent('openai:gpt-5')\nback = Agent('openai:gpt-5')\n\n@front.tool_plain\nasync def ask_back(q: str) -> str:\n"
+        "from pydantic_ai import Agent\nfront = Agent('openai:gpt-5')\nback = Agent('openai:gpt-5', tools=[lookup])\n\n@front.tool_plain\nasync def ask_back(q: str) -> str:\n"
         "    return (await back.run(q)).output\n\n@app.post('/ask')\nasync def ask(q: str):\n    return (await front.run(q)).output\n"
     )), {"LC": "D", "AP": "C"}),
     "claude agent sdk": (_py(ROUTE + (
@@ -285,6 +285,15 @@ def test_a_framework_is_read_like_a_plain_loop(name: str) -> None:
     assert {metric: path.metrics[metric].value for metric in expected} == expected, {m: e.note for m, e in path.metrics.items()}
 
 
+def test_an_approval_is_part_of_the_cvss_vector_not_of_the_control() -> None:
+    """AIVSS 5.3 and 6.1: a person who approves is User Interaction; the words still reach the agent."""
+    evidence = _only(_py(ROUTE + (
+        "from agents import Agent, Runner, function_tool\n\n@function_tool(needs_approval=True)\ndef pay(amount: int):\n    return bank.pay(amount)\n\nclerk = Agent(name='c', tools=[pay])\n\n"
+        "@app.post('/ask')\nasync def ask(q: str):\n    return await Runner.run(clerk, q)\n"
+    ))).metrics["LC"]
+    assert evidence.value == "D" and "User Interaction" in evidence.note
+
+
 # ─── What must stay a question ──────────────────────────────────────────────
 
 LOOP_FILES = SAMPLES["applies: yes"]
@@ -310,10 +319,6 @@ QUESTIONS: dict[str, tuple[dict[str, str], str, str]] = {
     "a server from the environment": (_py(SAMPLES["ES:W user's server"]["app/mcp_client.py"].replace("command=cfg['command'], args=cfg['args']", "command=MCP_COMMAND, args=MCP_ARGS")), "ES", "MCP_COMMAND"),
     "an answer that is only shown": ({**LOOP_FILES, "app/show.py": "from app.agent import agent\n\ndef show():\n    if 'yes' in agent([{'role': 'user', 'content': 'Ready?'}]):\n        print('ready')\n"}, "RH", "score or check"),
     "only a report's id comes in": ({**LOOP_FILES, "app/job.py": ROUTE + "from app.agent import agent\n\n@app.post('/run/{key}')\ndef run(key: str):\n    report = load_report(key)\n    return agent([{'role': 'user', 'content': report}])\n"}, "LC", "decides what"),
-    "a tool that needs approval": (_py(ROUTE + (
-        "from agents import Agent, Runner, function_tool\n\n@function_tool(needs_approval=True)\ndef pay(amount: int):\n    return bank.pay(amount)\n\nclerk = Agent(name='c', tools=[pay])\n\n"
-        "@app.post('/ask')\nasync def ask(q: str):\n    return await Runner.run(clerk, q)\n"
-    )), "LC", "needs_approval"),
     "a check that can refuse": (SAMPLES["LC:M authorised calls"], "LC", "authorize"),
 }
 
@@ -409,9 +414,6 @@ TS_QUESTIONS: dict[str, tuple[dict[str, str], str, str]] = {
     "somebody else's memory": ({"src/a.ts": (
         f"import {{ generateText, tool }} from 'ai';\nimport {{ MemoryClient }} from 'mem0ai';\nconst memory = new MemoryClient();\nexport const other = () => memory.search('x');\nexport const go = () => generateText({{ model, prompt: 'Go', {TS_TOOLS} }});\n"
     )}, "CP", "later turn"),
-    "a tool that needs approval": ({"src/a.ts": (
-        "import { generateText, tool } from 'ai';\nexport const go = (q) => generateText({ model, prompt: q, tools: { pay: tool({ inputSchema, needsApproval: true, execute }) } });\n"
-    )}, "LC", "needsApproval"),
     "tools that keep notes": ({"app/api/chat/route.ts": (
         "import { streamText, tool } from 'ai';\nexport async function POST(req) {\n  const { messages } = await req.json();\n  return streamText({ model, messages, tools: { saveMemory: tool({ execute }), recallMemory: tool({ execute }) } });\n}\n"
     )}, "CP", "saveMemory"),

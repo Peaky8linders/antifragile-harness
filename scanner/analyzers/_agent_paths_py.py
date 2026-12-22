@@ -1,8 +1,7 @@
-"""Python: follow the calls from where a run starts to the agent.
+"""Python: where agents run, and the ways in.
 
-This reads names and calls; it does not prove data flow. A call is followed when
-its target can be found through the file's own functions and imports. Whatever
-is not found stays an open question (see ``_agent_metrics_py``).
+This reads names and calls; it does not prove data flow. What looks like an
+agent but cannot be followed is listed as an open place, never passed over.
 """
 
 from __future__ import annotations
@@ -12,66 +11,69 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from scanner.analyzers._agent_code import AGENT_MAKERS, RUNS, functions_of
+from scanner.analyzers._agent_code import RUNS, holders, names_used, walk
 from scanner.analyzers._agent_common import label
-from scanner.analyzers._agent_path_model import product_code, ways_in
-from scanner.analyzers._base import AnalyzerContext, _cached_ast
+from scanner.analyzers._agent_path_model import Place, ways_in
+from scanner.analyzers._agent_project_py import (
+    TEAMS,
+    Made,
+    Project,
+    Unit,
+    called,
+    dispatches,
+    keyword_of,
+    last_of,
+    name_of,
+    names_a_tool,
+    starts_tools,
+    strings_in,
+)
 from scanner.analyzers._model_access import _PY_MODEL_CALLS, _callee
 
 _WORTH_READING_RE = re.compile(
-    r"tool_use|tool_calls|function_?call|\bRunner\b|kickoff|claude_agent_sdk|call_tool|AgentExecutor|ToolNode|bind_tools|GroupChat|AgentWorkflow"
-    r"|\b\w{0,40}Agent\s*\(|\bcreate_\w{0,40}(?:agent|supervisor|swarm)\s*\("
+    r"tool_use|tool_calls|toolUse|function_?call|functions\s*=|tools\s*=|\bRunner\b|kickoff|claude_agent_sdk|call_tool|requires_action|StateGraph"
+    r"|\bAgent|Agent\b|\bcreate_\w{0,40}(?:agent|supervisor|swarm)\s*\(|_agent\s*\(|\bTeam\b|ReAct|GroupChat|AgentWorkflow|\bexec\s*\(|\beval\s*\("
+    r"|subprocess|os\.system"
 )
-_RUNS_SOMETHING_RE = re.compile(r"\.(?:" + "|".join(sorted(RUNS | {"query"})) + r")\s*\(")
-_MODEL_FIELDS = frozenset({"messages", "input", "inputs", "contents", "prompt", "system", "instructions"})
-_NAMES_A_TOOL = frozenset({
-    "tool_calls", "tool_use", "toolUse", "function_call", "function_calls", "function_call_output", "tool_result", "toolResult", "call_tool",
+RUN_CALLS = RUNS | {
+    "chat", "achat", "get_response", "invoke_stream", "invoke_async", "stream_async", "stream_events", "astream_events", "run_stream_events",
+    "run_stream_sync", "run_live", "batch", "abatch", "print_response", "aprint_response", "a_initiate_chat", "reply",
+}
+_RUNS_SOMETHING_RE = re.compile(r"\.(?:" + "|".join(sorted(RUN_CALLS | {"query"})) + r")\s*\(")
+MODEL_FIELDS = frozenset({"messages", "input", "inputs", "contents", "prompt", "system", "instructions"})
+# Arguments of an agent's run that hold text. `deps`, `config` and `context` hold ids and settings.
+_RUN_FIELDS = MODEL_FIELDS | {
+    "message", "user_prompt", "user_msg", "user_message", "user_input", "task", "tasks", "query", "question", "text", "new_message", "content", "msg",
+    "message_history", "chat_history", "history", "goal",
+}
+_TOOL_FIELDS = ("tools", "functions", "plugins", "toolsets", "builtin_tools")
+_SETTINGS = ("config", "generation_config", "toolConfig", "tool_config")
+_SDK_LOOPS = frozenset({"tool_runner", "run_tools"})  # the SDK calls the model and the tools in turn
+# A conversation the provider keeps: the tools were named when it was set up.
+_SESSIONS = frozenset({
+    "create_and_poll", "submit_tool_outputs", "submit_tool_outputs_and_poll", "submit_tool_outputs_stream", "send_message", "send_message_async",
+    "send_message_stream",
 })
-_LISTS_REQUESTS = frozenset({"tool_calls", "function_calls"})
-_ARGUMENTS = frozenset({"input", "arguments", "args"})
-TEAMS = frozenset({
-    "Crew", "RoundRobinGroupChat", "SelectorGroupChat", "MagenticOneGroupChat", "GroupChatManager", "AgentGroupChat", "AgentWorkflow",
-    "create_supervisor", "create_swarm",
-})
-_MAKERS = AGENT_MAKERS | TEAMS | {"ClaudeSDKClient"}
-HANDS_OVER_TO = frozenset({"handoffs", "sub_agents", "subagents", "managed_agents"})
-# LangGraph's own tool loop: a compiled graph with a node that runs the tools the model named.
-_TOOL_GRAPH_RE = re.compile(r"\b(?:ToolNode|bind_tools)\s*\(")
-_MAX_CALLERS = 200
-_MAX_WALK = 600
+# What an answer is made of. `if block.type == "text"` reads it, `if plan.action == "refund"` obeys it.
+_SHAPE_RE = re.compile(
+    r"(?!.*(?:action|intent|command|route|next|decision|tool|operation))"
+    r"(?:.*_)?(?:type|kind|role|status|reason|event|object|level|language|lang|format|mode|state|index|id)|.*(?:Type|Kind|Reason|Status|State|Id)",
+)
+HANDS_OVER_TO = frozenset({"handoffs", "sub_agents", "subagents", "managed_agents", "can_handoff_to"})
+_MAX_CALLS = 200
 
 _ROUTES = frozenset({"post", "get", "put", "patch", "delete", "route", "websocket", "api_route", "api_view"})
 _BOT_EVENTS = frozenset({"event", "message", "message_handler", "on_message", "slash_command"})
 _BOT_RECEIVER_RE = re.compile(r"^(?:app|bot|client|dp|router|cl|chainlit|slack_app|tree|application)$")
-_ROUTE_RE = re.compile(r"/[\w/{}<>:.\-]{0,80}")
-
-
-@dataclass(eq=False)
-class Unit:
-    """A function, or a file's own code (``name`` is then empty)."""
-
-    path: str
-    name: str
-    node: ast.AST
-    nodes: list[ast.AST]
-    calls: list[ast.Call] = field(default_factory=list)
-    owner: str = ""  # the class it is a method of
-
-    @property
-    def line(self) -> int:
-        return getattr(self.node, "lineno", 1)
-
-    @property
-    def params(self) -> list[ast.arg]:
-        arguments = getattr(self.node, "args", None)
-        if not isinstance(arguments, ast.arguments):
-            return []
-        every = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
-        return every[1:] if every and every[0].arg in ("self", "cls") else every
-
-    @property
-    def shown(self) -> str:
-        return f"{label(self.name, 'a function')}()" if self.name else self.path
+_ROUTE_RE = re.compile(r"/[\w/{}<>:.\-]{0,80}", re.ASCII)
+_BY_REFERENCE_RE = re.compile(
+    r"\b(?:add_api_route|add_url_rule|add_route|add_api_websocket_route|add_post|add_get|\w{0,40}Route|re_path|path|ChatInterface|submit|click"
+    r"|\w{0,40}Handler|add_handler|register_message_handler)\s*\("
+)
+_ADDRESSED = frozenset({
+    "add_api_route", "add_url_rule", "add_route", "add_api_websocket_route", "add_post", "add_get", "Route", "WebSocketRoute", "APIRoute", "path", "re_path",
+})
+_REQUEST_READS = frozenset({"POST", "GET", "body", "data", "json"})
 
 
 @dataclass(eq=False)
@@ -85,347 +87,304 @@ class Site:
     maker_path: str = ""
     loop: list[Unit] = field(default_factory=list)  # where a loop written by hand starts the tools
 
+    @property
+    def agent(self) -> str:
+        """Tells this agent from others: what made it, or the function that is its loop."""
+        return str(id(self.maker) if self.maker is not None else id(self.unit))
+
+    @property
+    def made_by(self) -> str:
+        return last_of(called(self.maker)) if self.maker is not None else ""
+
+    @property
+    def place(self) -> tuple[str, int]:
+        return self.unit.path, self.call.lineno
+
 
 Chain = list[tuple[Unit, ast.Call]]
 
 
-def last_of(name: str) -> str:
-    return name.rpartition(".")[2]
+# ─── What a model call is given ─────────────────────────────────────────
 
 
-def walk(node: ast.AST) -> Iterator[ast.AST]:
-    """``ast.walk`` with an end: a planted expression can be as long as the file."""
-    for count, inner in enumerate(ast.walk(node)):
-        if count > _MAX_WALK:
-            return
-        yield inner
+def _setting(project: Project, path: str, value: ast.expr | None) -> ast.expr | None:
+    """A value, or what the name of a value is bound to."""
+    if isinstance(value, (ast.Name, ast.Attribute)):
+        return next(iter(project.bindings(path).get(name_of(value), [])), value)
+    return value
 
 
-def root_of(node: ast.AST) -> str:
-    """``body`` for ``body["text"].strip()``."""
-    for _ in range(24):
-        if isinstance(node, (ast.Attribute, ast.Subscript)):
-            node = node.value
-        elif isinstance(node, ast.Call):
-            node = node.func
-        else:
-            break
-    return node.id if isinstance(node, ast.Name) else ""
+def tools_given(project: Project, path: str, call: ast.Call) -> list[ast.expr]:
+    """What a call names as tools, also inside ``config=`` (Gemini) and ``toolConfig=`` (Bedrock)."""
+    found = [value for name in _TOOL_FIELDS if (value := keyword_of(call, name)) is not None]
+    for name in _SETTINGS:
+        value = _setting(project, path, keyword_of(call, name))
+        if name in ("toolConfig", "tool_config") and value is not None:
+            found.append(value)
+        elif isinstance(value, ast.Call):
+            found += [inner for key in _TOOL_FIELDS if (inner := keyword_of(value, key)) is not None]
+        elif isinstance(value, ast.Dict):
+            found += [v for k, v in zip(value.keys, value.values, strict=True) if isinstance(k, ast.Constant) and k.value in _TOOL_FIELDS]
+    return [value for value in found if not isinstance(value, ast.Constant) and not (isinstance(value, (ast.List, ast.Tuple)) and not value.elts)]
 
 
-def keyword_of(call: ast.Call, *names: str) -> ast.expr | None:
-    return next((k.value for k in call.keywords if k.arg in names), None)
+def _asks_a_model(project: Project, unit: Unit) -> list[ast.Call]:
+    """Calls that give a model text; the ones that also give it tools come first."""
+    with_tools = [c for c in unit.calls if tools_given(project, unit.path, c) and not project.makes_agent(unit.path, c)]
+    known = set(map(id, with_tools))
+    others = [
+        c for c in unit.calls
+        if id(c) not in known and last_of(_callee(c.func)) in _PY_MODEL_CALLS and any(k.arg is None or k.arg in MODEL_FIELDS for k in c.keywords)
+    ]
+    return [*with_tools, *others]
 
 
-def strings_in(node: ast.AST) -> list[str]:
-    return [n.value for n in walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+def _forced(project: Project, path: str, call: ast.Call) -> bool:
+    """``tool_choice={"type": "tool", "name": "invoice"}``: the tool only gives the answer its shape."""
+    choice = _setting(project, path, keyword_of(call, "tool_choice", "function_call"))
+    return isinstance(choice, ast.Dict) and any(isinstance(k, ast.Constant) and k.value in ("name", "function") for k in choice.keys)
 
 
-class Project:
-    """The product's Python files; each is taken apart only when a path leads to it."""
-
-    def __init__(self, ctx: AnalyzerContext) -> None:
-        self.ctx = ctx
-        self.sources = product_code(ctx, (".py",))
-        self._units: dict[str, list[Unit]] = {}
-        self._by_name: dict[str, dict[str, list[Unit]]] = {}
-        self._imports: dict[str, dict[str, tuple[str, str]]] = {}
-        self._bindings: dict[str, dict[str, list[ast.expr]]] = {}
-        self._modules: dict[str, str] = {}
-        self._callers: dict[int, list[tuple[Unit, ast.Call]]] = {}
-        for path in sorted(self.sources):
-            parts = path[:-3].split("/")
-            if parts[-1] == "__init__":
-                parts.pop()
-            for start in range(len(parts)):
-                self._modules.setdefault(".".join(parts[start:]), path)
-
-    def units(self, path: str) -> list[Unit]:
-        if path not in self._units:
-            self._take_apart(path)
-        return self._units[path]
-
-    def unit(self, path: str, name: str, owner: str = "") -> Unit | None:
-        """The function of that name: the class's own when ``owner`` has one, otherwise one outside classes first."""
-        self.units(path)
-        found = self._by_name[path].get(name, [])
-        return next((u for u in found if u.owner == owner), found[0] if found else None)
-
-    def imports(self, path: str) -> dict[str, tuple[str, str]]:
-        """``{"agent": ("app.agent", "agent")}`` for ``from app.agent import agent``."""
-        self.units(path)
-        return self._imports[path]
-
-    def bindings(self, path: str) -> dict[str, list[ast.expr]]:
-        """Every value a name or attribute is given anywhere in the file."""
-        self.units(path)
-        return self._bindings[path]
-
-    def _take_apart(self, path: str) -> None:
-        self._units[path], self._by_name[path], self._imports[path], self._bindings[path] = [], {}, {}, {}
-        tree = _cached_ast(self.ctx, path, self.sources.get(path, ""))
-        if tree is None:
-            return
-        folder = path.split("/")[:-1]
-        classes = {
-            id(method): node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-            for method in node.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        for name, owner, nodes in functions_of(tree):
-            nodes.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
-            unit = Unit(path, name, owner, nodes, [n for n in nodes if isinstance(n, ast.Call)], classes.get(id(owner), ""))
-            self._units[path].append(unit)
-            self._by_name[path].setdefault(name, []).append(unit)
-            for node in nodes:
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        self._imports[path][alias.asname or alias.name.split(".")[0]] = (alias.name, "")
-                elif isinstance(node, ast.ImportFrom):
-                    module = node.module or ""
-                    if node.level:
-                        base = folder[:len(folder) - node.level + 1]
-                        module = ".".join([*base, *([module] if module else [])])
-                    for alias in node.names:
-                        self._imports[path][alias.asname or alias.name] = (module, alias.name)
-                elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                        bound = target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute) else ""
-                        if bound:
-                            self._bindings[path].setdefault(bound, []).append(node.value)
-                elif isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name):
-                    self._bindings[path].setdefault(node.optional_vars.id, []).append(node.context_expr)
-
-    def file_of(self, module: str) -> str:
-        return self._modules.get(module, "")
-
-    def home_of(self, path: str, name: str) -> str:
-        """The project file an imported name comes from."""
-        module, original = self.imports(path).get(name, ("", ""))
-        if not module:
-            return ""
-        return (self.file_of(f"{module}.{original}") if original else "") or self.file_of(module)
-
-    def resolve(self, path: str, func: ast.expr, owner: str = "") -> Unit | None:
-        """The project function a call reaches, when names and imports lead there. ``owner``: the class the call is written in."""
-        if isinstance(func, ast.Name):
-            own = self.unit(path, func.id)
-            if own:
-                return own
-            module, original = self.imports(path).get(func.id, ("", ""))
-            home = self.file_of(module) if original else ""
-            return self.unit(home, original) if home else None
-        if not isinstance(func, ast.Attribute):
-            return None
-        base = func.value
-        name = base.id if isinstance(base, ast.Name) else base.attr if isinstance(base, ast.Attribute) else ""
-        if name in ("self", "cls"):
-            return self.unit(path, func.attr, owner)
-        home, made_by = self.home_of(path, name), ""
-        if not home:
-            for value in [base] if isinstance(base, ast.Call) else self.bindings(path).get(name, [])[:3]:  # `Bot().answer(q)`, `bot = Bot()`
-                if isinstance(value, ast.Call):
-                    made_by = _callee(value.func).split(".")[0]
-                    home = self.home_of(path, made_by) or (path if made_by[:1].isupper() and self.unit(path, func.attr) else "")
-                    if home:
-                        break
-        return self.unit(home, func.attr, made_by) if home else None
-
-    def target(self, unit: Unit, call: ast.Call) -> Unit | None:
-        """The project function that a call written in ``unit`` reaches."""
-        return self.resolve(unit.path, call.func, unit.owner)
-
-    def maker(self, path: str, node: ast.expr, depth: int = 0) -> tuple[ast.Call, str] | None:
-        """The call that made this agent, and its file: ``writer`` leads to ``Agent(name="writer")``."""
-        if depth > 4:
-            return None
-        if isinstance(node, ast.Await):
-            node = node.value
-        if isinstance(node, ast.Call):
-            last = last_of(_callee(node.func))
-            if last in _MAKERS:
-                return node, path
-            if last in ("compile", "with_config", "bind") and isinstance(node.func, ast.Attribute):
-                inner = self.maker(path, node.func.value, depth + 1)
-                graph = last == "compile" and "StateGraph" in self.sources[path] and _TOOL_GRAPH_RE.search(self.sources[path])
-                return inner or ((node, path) if graph else None)
-            factory = self.resolve(path, node.func)  # `agent = build_agent(config)`
-            for step in factory.nodes if factory and factory.name else ():
-                made = self.maker(factory.path, step.value, depth + 1) if factory and isinstance(step, ast.Return) and step.value else None
-                if made:
-                    return made
-            return None
-        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
-        module, original = self.imports(path).get(name, ("", ""))
-        home = self.file_of(module) if original else ""
-        places = [(path, value) for value in self.bindings(path).get(name, [])[:4]]
-        if home and home != path:
-            places += [(home, value) for value in self.bindings(home).get(original, [])[:4]]
-        for where, value in places:
-            found = self.maker(where, value, depth + 1)
-            if found:
-                return found
-        return None
-
-    def callers(self, unit: Unit) -> list[tuple[Unit, ast.Call]]:
-        if not unit.name:
-            return []
-        if id(unit) in self._callers:
-            return self._callers[id(unit)]
-        found: list[tuple[Unit, ast.Call]] = []
-        for path, content in self.sources.items():
-            if unit.name not in content:
-                continue
-            for other in self.units(path):
-                if other is unit:
-                    continue
-                for call in other.calls:
-                    if last_of(_callee(call.func)) == unit.name and self.target(other, call) is unit:
-                        found.append((other, call))
-                        break
-            if len(found) > _MAX_CALLERS:
-                break
-        self._callers[id(unit)] = found
-        return found
+def _model_text(call: ast.Call) -> list[ast.expr]:
+    named = [k.value for k in call.keywords if k.arg is None or k.arg in MODEL_FIELDS]
+    return named or list(call.args)
 
 
 # ─── Where agents run ───────────────────────────────────────────────────
 
 
-# Calls that take a tool request without starting anything.
-_ONLY_KEEP = frozenset({"append", "extend", "print", "str", "repr", "len", "isinstance", "getattr", "hasattr", "dumps", "info", "debug"})
+class Finder:
+    """Every place in the project where an agent runs, and what looks like one but cannot be followed."""
 
+    def __init__(self, project: Project, model_files: frozenset[str]) -> None:
+        self.project, self.model_files = project, model_files
+        self.sites: list[Site] = []
+        self.known: set[str] = set()  # files whose agents, or whose lack of one, are settled
+        self.open: list[tuple[Unit, int]] = []
+        self._explained: set[int] = set()  # functions that belong to an agent that was found
+        self._helpers: dict[int, list[tuple[Unit, ast.Call]]] = {}
+        self._asks: dict[int, list[ast.Call]] = {}
 
-def starts_tools(unit: Unit) -> list[ast.Call]:
-    """Calls that start the tool the model named: ``HANDLERS[b.name](**b.input)``, ``run_tool(b.name, b.input)``, ``self.execute(call)``."""
-    requests = {
-        inner.id for node in unit.nodes if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension))
-        and any(isinstance(n, ast.Attribute) and n.attr in _LISTS_REQUESTS for n in walk(node.iter))
-        for inner in walk(node.target) if isinstance(inner, ast.Name)
-    }
-    out = []
-    for call in unit.calls:
-        given = [*call.args, *(k.value for k in call.keywords)]
-        by_name = isinstance(call.func, ast.Subscript) and any(isinstance(n, ast.Attribute) and n.attr == "name" for n in walk(call.func.slice))
-        whole = any(isinstance(g, ast.Name) and g.id in requests for g in given) and last_of(_callee(call.func)) not in _ONLY_KEEP
-        if by_name or whole or any(_part(n) in _ARGUMENTS for g in given for n in walk(g)):
-            out.append(call)
-    return out
+    def find(self) -> None:
+        project = self.project
+        worth = [path for path, content in project.sources.items() if path in self.model_files or _WORTH_READING_RE.search(content)]
+        # An agent made in one file is often run in another that never says "agent".
+        running = [path for path, content in project.sources.items() if worth and _RUNS_SOMETHING_RE.search(content)]
+        elsewhere = self._read_loops([unit for path in worth for unit in project.units(path)])
+        self._read_agents(list(dict.fromkeys([*worth, *running])))
+        for site in elsewhere if self.model_files else ():
+            if id(site.unit) not in self._explained:
+                self.sites.append(site)
+                self._explained.add(id(site.unit))
+        for path in worth:
+            for unit in project.units(path):
+                line = self._looks_like_one(unit) if id(unit) not in self._explained else 0
+                if line:
+                    self.open.append((unit, line))
 
+    def called_by(self, unit: Unit) -> list[tuple[Unit, ast.Call]]:
+        """The project functions a function calls."""
+        if id(unit) not in self._helpers:
+            found = [(t, c) for c in unit.calls[:_MAX_CALLS] if (t := self.project.target(unit, c)) and t.name and t is not unit]
+            self._helpers[id(unit)] = found
+        return self._helpers[id(unit)]
 
-def _part(node: ast.AST) -> str:
-    """``input`` for ``block.input`` and for ``block["input"]``."""
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    key = node.slice.value if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) else ""
-    return key if isinstance(key, str) else ""
+    def asks(self, unit: Unit) -> list[ast.Call]:
+        if id(unit) not in self._asks:
+            self._asks[id(unit)] = _asks_a_model(self.project, unit)
+        return self._asks[id(unit)]
 
+    # Loops written by hand
 
-def _names_a_tool(unit: Unit) -> bool:
-    return any(
-        (isinstance(n, ast.Attribute) and n.attr in _NAMES_A_TOOL) or (isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value in _NAMES_A_TOOL)
-        for n in unit.nodes
-    )
-
-
-def _asks_a_model(unit: Unit) -> list[ast.Call]:
-    """Calls that give a model text; the ones that also give it tools come first."""
-    asks = [
-        c for c in unit.calls
-        if keyword_of(c, "tools") is not None and last_of(_callee(c.func)) not in _MAKERS
-        or (last_of(_callee(c.func)) in _PY_MODEL_CALLS and any(k.arg is None or k.arg in _MODEL_FIELDS for k in c.keywords))
-    ]
-    return sorted(asks, key=lambda c: keyword_of(c, "tools") is None)
-
-
-def _forced(call: ast.Call) -> bool:
-    """``tool_choice={"type": "tool", "name": "invoice"}``: the tool only gives the answer its shape."""
-    choice = keyword_of(call, "tool_choice")
-    return isinstance(choice, ast.Dict) and any(isinstance(k, ast.Constant) and k.value in ("name", "function") for k in choice.keys)
-
-
-def _raw_loop(project: Project, unit: Unit) -> Site | None:
-    """A loop written by hand around a model call; its steps can be in functions it calls."""
-    helpers = list(_called(project, unit))
-    parts = [unit, *(helper for helper, _call in helpers)]
-    loop = [part for part in parts if starts_tools(part)]
-    if not loop or not any(_names_a_tool(part) for part in parts):
-        return None
-    asks = _asks_a_model(unit)
-    if asks:
-        given = [k.value for c in asks for k in c.keywords if k.arg is None or k.arg in _MODEL_FIELDS]
-        return Site(unit, asks[0], [*given, *(asks[0].args if last_of(_callee(asks[0].func)) not in _PY_MODEL_CALLS else [])], loop=loop)
-    for helper, call in helpers:
-        inner = _asks_a_model(helper)
-        if inner and keyword_of(inner[0], "tools") is not None:
-            return Site(unit, inner[0] if _forced(inner[0]) else call, [*call.args, *(k.value for k in call.keywords)], loop=loop)
-    return None
-
-
-def _called(project: Project, unit: Unit) -> Iterator[tuple[Unit, ast.Call]]:
-    for call in unit.calls[:200]:
-        target = project.target(unit, call)
-        if target and target.name and target is not unit:
-            yield target, call
-
-
-def _framework_run(project: Project, unit: Unit, call: ast.Call) -> Site | None:
-    """``Runner.run(agent, q)``, ``agent.invoke(...)``, ``Crew(...).kickoff()``, ``query(prompt=...)``."""
-    name = _callee(call.func)
-    last = last_of(name)
-    if last == "query" and project.imports(unit.path).get(name.split(".")[0], ("", ""))[0].startswith("claude_agent_sdk"):
-        return Site(unit, call, [*call.args, *(k.value for k in call.keywords if k.arg == "prompt")])
-    if not (isinstance(call.func, ast.Attribute) and (last in RUNS or last == "query")):
-        return None
-    handed = keyword_of(call, "agent", "starting_agent")
-    for number, value in enumerate([call.func.value, *call.args[:1], *([handed] if handed is not None else [])]):
-        made = project.maker(unit.path, value)
-        if made and (last == "query") == (last_of(_callee(made[0].func)) == "ClaudeSDKClient"):
-            given = [g for g in [*call.args, *(k.value for k in call.keywords)] if g is not value]
-            if number == 0 and isinstance(value, ast.Call):  # `Crew(tasks=[...]).kickoff()`
-                given += [k.value for k in value.keywords]
-            return Site(unit, call, given, *made)
-    return None
-
-
-def find_sites(project: Project) -> tuple[list[Site], set[str]]:
-    """Where agents run, and the files whose model calls turned out to be no agent."""
-    sites: list[Site] = []
-    settled: set[str] = set()
-    made: list[tuple[str, Unit, ast.Call]] = []
-    below: set[int] = set()  # agents that another one hands over to, or uses as a tool
-    worth = [path for path, content in project.sources.items() if _WORTH_READING_RE.search(content)]
-    # An agent made in one file is often run in another that never says "agent".
-    running_it = [path for path, content in project.sources.items() if worth and _RUNS_SOMETHING_RE.search(content)]
-    for path in dict.fromkeys([*worth, *running_it]):
-        units = project.units(path)
-        loops = [site for unit in units if (site := _raw_loop(project, unit))]
-        for site in loops:
-            if _forced(site.call):
-                settled.add(path)
-            elif not any(other is not site and any(other.unit is part for part, _call in _called(project, site.unit)) for other in loops):
-                sites.append(site)  # otherwise the function it calls is the loop
-        team = any(last_of(_callee(call.func)) in TEAMS for unit in units for call in unit.calls)
+    def _read_loops(self, units: list[Unit]) -> list[Site]:
+        """Finds the loops; returns the functions that start tools for a model that is asked somewhere else."""
+        full: list[Site] = []
+        partial: list[Site] = []
         for unit in units:
-            for call in unit.calls:
-                last = last_of(_callee(call.func))
-                if last in _MAKERS:
-                    made.append((path, unit, call))
-                    if team and last not in TEAMS:
-                        below.add(id(call))
-                    for keyword in call.keywords:
-                        if keyword.arg in HANDS_OVER_TO | {"agents", "tools"}:
-                            for inner in walk(keyword.value):
-                                other_agent = project.maker(path, inner) if isinstance(inner, (ast.Name, ast.Attribute, ast.Call)) else None
-                                if other_agent:
-                                    below.add(id(other_agent[0]))
-                running = _framework_run(project, unit, call)
-                if running:
-                    sites.append(running)
-    run = {id(site.maker) for site in sites if site.maker is not None}
-    for path, unit, call in made:  # started by its framework, as Google's ADK does with `root_agent`, or by code not found here
-        if id(call) not in run and id(call) not in below:
-            sites.append(Site(unit if unit.name else Unit(path, "", call, []), call, [], call, path))
-    return sites, settled
+            site = self._loop(unit) or self._sdk_loop(unit) or self._runs_what_it_writes(unit)
+            if site is not None:
+                (full if site.given else partial).append(site)
+        parts = {id(site): {id(helper) for helper, _call in self.called_by(site.unit)} for site in full}
+        loops = {id(site.unit) for site in full}
+        for site in full:
+            if _forced(self.project, site.unit.path, site.call):
+                self._explained |= {id(site.unit), *parts[id(site)]}
+                self.known.add(site.unit.path)
+            elif not parts[id(site)] & loops or (dispatches(site.unit) and self.asks(site.unit)):  # otherwise the function it calls is the loop
+                self.sites.append(site)
+                self._explained |= {id(site.unit), *(id(unit) for unit in site.loop)}
+        return [site for site in partial if not any(id(site.unit) in helpers for helpers in parts.values())]
+
+    def _loop(self, unit: Unit) -> Site | None:
+        """A model call, and code that starts the tool it asked for; the steps can be in functions this one calls."""
+        parts = [unit, *(helper for helper, _call in self.called_by(unit))]
+        if not any(names_a_tool(part) for part in parts):
+            return None
+        loop = [part for part in parts if dispatches(part) or (names_a_tool(unit) and starts_tools(part))]
+        if not loop:
+            return None
+        asks = self.asks(unit)
+        if asks:
+            return Site(unit, asks[0], [text for call in asks for text in _model_text(call)], loop=loop)
+        for helper, call in self.called_by(unit):
+            inner = self.asks(helper)
+            if inner and tools_given(self.project, helper.path, inner[0]):
+                shaped = _forced(self.project, helper.path, inner[0])
+                return Site(unit, inner[0] if shaped else call, [*call.args, *(k.value for k in call.keywords)], loop=loop)
+        if not dispatches(unit):
+            return None
+        session = next((c for c in unit.calls if last_of(_callee(c.func)) in _SESSIONS), None)
+        return Site(unit, session, [], loop=[unit]) if session else None
+
+    def _sdk_loop(self, unit: Unit) -> Site | None:
+        """``client.beta.messages.tool_runner(tools=[...])``, and Gemini given Python functions, which it calls itself."""
+        for call in unit.calls:
+            last = last_of(_callee(call.func))
+            if last in _SDK_LOOPS and tools_given(self.project, unit.path, call):
+                return Site(unit, call, _model_text(call))
+            made = call
+            if last.startswith("send_message") and isinstance(call.func, ast.Attribute):  # chat = client.chats.create(config=...)
+                behind = _setting(self.project, unit.path, call.func.value)
+                made = behind if isinstance(behind, ast.Call) else call
+            elif not last.startswith("generate_content"):
+                continue
+            given = tools_given(self.project, unit.path, made)
+            if keyword_of(made, "config") is not None and any(isinstance(n, ast.Name) and not n.id.isupper() for value in given for n in walk(value)):
+                return Site(unit, call, _model_text(call), *((made, unit.path) if made is not call else ()))
+        return None
+
+    def _runs_what_it_writes(self, unit: Unit) -> Site | None:
+        """``exec(answer)``, ``subprocess.run(plan["command"], shell=True)``, ``TOOLS[action](...)``."""
+        asks = [(c, _model_text(c)) for c in self.asks(unit)]
+        asks += [(c, [*c.args, *(k.value for k in c.keywords)]) for helper, c in self.called_by(unit) if self.asks(helper)]
+        if not asks:
+            return None
+        held = holders(unit.nodes, {id(call): "model" for call, _text in asks})
+        for call in unit.calls:
+            name = _callee(call.func)
+            first = call.args[0] if call.args else None
+            if isinstance(call.func, ast.Subscript):
+                chosen: ast.expr | None = call.func.slice
+            elif name in ("exec", "eval", "os.system") or name.startswith("subprocess."):
+                chosen = first.elts[0] if isinstance(first, (ast.List, ast.Tuple)) and first.elts else first
+            else:
+                continue
+            if chosen is not None and not isinstance(chosen, (ast.JoinedStr, ast.Constant)) and names_used(chosen) & held.keys():
+                return Site(unit, asks[0][0], [text for _call, texts in asks for text in texts], loop=[unit])
+        return None
+
+    # Agents of a library
+
+    def _read_agents(self, paths: list[str]) -> None:
+        project = self.project
+        made: list[tuple[Unit, ast.Call]] = []
+        below: set[int] = set()  # agents that another one hands over to, or uses as a tool
+        for path in paths:
+            here = [(unit, call) for unit in project.units(path) for call in unit.calls if project.makes_agent(path, call)]
+            team = any(last_of(called(call)) in TEAMS for _unit, call in here)
+            for unit, call in here:
+                made.append((unit, call))
+                self.known.add(path)
+                if team and last_of(called(call)) not in TEAMS:
+                    below.add(id(call))
+                for keyword in call.keywords:
+                    if keyword.arg in HANDS_OVER_TO | {"agent", "agents", "tools", "members", "participants"}:
+                        for inner in walk(keyword.value):
+                            other = project.maker(path, inner, unit) if isinstance(inner, (ast.Name, ast.Attribute, ast.Call)) else None
+                            if other and other[0] is not call:
+                                below.add(id(other[0]))
+            for unit in project.units(path):
+                for call in unit.calls:
+                    site = self._run(unit, call)
+                    if site:
+                        self.sites.append(site)
+                        self.known.add(path)
+        run = {id(site.maker) for site in self.sites if site.maker is not None}
+        for unit, call in made:  # started by its framework, as Google's ADK does with `root_agent`, or by code not found here
+            if id(call) not in run and id(call) not in below:
+                self.sites.append(Site(unit if unit.name else Unit(unit.path, "", call, []), call, [], call, unit.path))
+        for site in self.sites:
+            if site.made_by == "compile":
+                self._explained |= {id(step) for step in project.steps(site.maker_path)}
+
+    def _run(self, unit: Unit, call: ast.Call) -> Site | None:
+        """``Runner.run(agent, q)``, ``agent.invoke(...)``, ``Crew(...).kickoff()``, ``agent(q)``, ``query(prompt=...)``."""
+        project, name = self.project, _callee(call.func)
+        last = last_of(name)
+        if last == "query" and project.imports(unit.path).get(name.split(".")[0], ("", ""))[0].startswith("claude_agent_sdk"):
+            return Site(unit, call, [*call.args, *(k.value for k in call.keywords if k.arg == "prompt")])
+        text = [k.value for k in call.keywords if k.arg in _RUN_FIELDS]
+        if last not in RUN_CALLS and last != "query":  # an agent called like a function
+            if not name_of(call.func) or project.makes_agent(unit.path, call):
+                return None
+            itself = project.maker(unit.path, call.func, unit)
+            return self._site(unit, call, [*call.args[:1], *text], itself) if itself else None
+        if not isinstance(call.func, ast.Attribute):
+            return None
+        handed = keyword_of(call, "agent", "starting_agent")
+        for number, value in enumerate([call.func.value, *call.args[:1], *([handed] if handed is not None else [])]):
+            made = project.maker(unit.path, value, unit)
+            if made and (last == "query") == (last_of(called(made[0])) == "ClaudeSDKClient"):
+                return self._site(unit, call, [*(call.args[1:2] if number == 1 else call.args[:1]), *text], made)
+        return None
+
+    @staticmethod
+    def _site(unit: Unit, call: ast.Call, given: list[ast.expr], made: Made) -> Site:
+        maker, path = made
+        if any(inner is maker for inner in unit.calls):  # `Crew(tasks=[...]).kickoff()`, `Agent(task=text).run()`
+            given = [*given, *(k.value for k in maker.keywords if k.arg in _RUN_FIELDS)]
+        return Site(unit, call, given, maker, path)
+
+    # What cannot be followed
+
+    def _looks_like_one(self, unit: Unit) -> int:
+        """The line of something that looks like an agent's step, 0 when there is none."""
+        project = self.project
+        if self.model_files and unit.calls and dispatches(unit):
+            return next(iter(starts_tools(unit) or unit.calls)).lineno
+        for call in unit.calls:
+            if last_of(_callee(call.func)) in _PY_MODEL_CALLS and tools_given(project, unit.path, call) and not project.makes_agent(unit.path, call):
+                return 0 if _forced(project, unit.path, call) else call.lineno
+        asks = {id(c): "model" for c in self.asks(unit)}
+        held = holders(unit.nodes, asks) if asks else {}
+        return self._obeys(unit, set(held)) if held else 0
+
+    @staticmethod
+    def _obeys(unit: Unit, held: set[str]) -> int:
+        """The line where a word of the model picks the branch: ``if plan.action == "refund": refund()`` ... ``elif``."""
+        seen: dict[str, set[str]] = {}
+        first: dict[str, int] = {}
+        for node in unit.nodes:
+            if isinstance(node, ast.Match) and names_used(node.subject) & held and not _SHAPE_RE.fullmatch(_word_in(node.subject)):
+                return node.lineno
+            test = node.test if isinstance(node, ast.If) else None
+            if not (isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Eq) and isinstance(test.comparators[0], ast.Constant)):
+                continue
+            word = _word_in(test.left)
+            if not word or _SHAPE_RE.fullmatch(word) or not names_used(test.left) & held:
+                continue
+            if any(isinstance(i, ast.Call) for part in node.body for i in walk(part)):  # type: ignore[attr-defined]
+                seen.setdefault(word, set()).add(str(test.comparators[0].value)[:80])
+                first.setdefault(word, node.lineno)  # type: ignore[attr-defined]
+                if len(seen[word]) > 1:
+                    return first[word]
+        return 0
+
+
+def _word_in(node: ast.expr) -> str:
+    """``action`` for ``plan.action``, ``plan["action"]`` and ``action``; "" for anything longer."""
+    if isinstance(node, ast.Subscript):
+        return node.slice.value if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str) else ""
+    return name_of(node)
+
+
+def open_places(finder: Finder) -> list[Place]:
+    """One place per file, its first."""
+    found: dict[str, Place] = {}
+    for unit, line in finder.open:
+        if unit.path not in found or line < found[unit.path].line:
+            found[unit.path] = Place(unit.path, line)
+    return list(found.values())
 
 
 # ─── The ways in ────────────────────────────────────────────────────────
@@ -433,7 +392,7 @@ def find_sites(project: Project) -> tuple[list[Site], set[str]]:
 
 def is_command_line(unit: Unit) -> bool:
     """``@app.command()`` of Typer or Click; Slack's ``@app.command("/ship")`` and a Discord bot's are typed by people elsewhere."""
-    for decorator in getattr(unit.node, "decorator_list", ()):
+    for decorator in unit.decorators:
         receiver, _, last = _callee(decorator).rpartition(".")
         if last == "command" and last_of(receiver) not in ("bot", "client", "tree", "dp", "router", "slack_app"):
             given = decorator.args[0] if isinstance(decorator, ast.Call) and decorator.args else None
@@ -441,40 +400,78 @@ def is_command_line(unit: Unit) -> bool:
     return False
 
 
-def handler_name(project: Project, unit: Unit) -> str:
-    """``"POST /chat"`` for a route, the function's name for a bot or widget handler, ``""`` for others."""
-    if not unit.name:
-        return ""
-    for decorator in getattr(unit.node, "decorator_list", ()):
-        receiver, _, last = _callee(decorator).rpartition(".")
-        if last in _ROUTES and (receiver or last == "api_view"):
-            given = decorator.args[0] if isinstance(decorator, ast.Call) and decorator.args else None
-            address = given.value if isinstance(given, ast.Constant) else ""
-            listed = keyword_of(decorator, "methods") if isinstance(decorator, ast.Call) else None
-            methods = strings_in(listed) if listed is not None else []
-            verb = (methods[0] if methods else "") if last in ("route", "api_route", "api_view") else last
-            if isinstance(address, str) and _ROUTE_RE.fullmatch(address):
-                return f"{label(verb.upper(), '')} {address}".strip()
-            return unit.shown
-        if last in _BOT_EVENTS and _BOT_RECEIVER_RE.match(last_of(receiver)):
-            return unit.shown
-        if last == "command" and not is_command_line(unit):
-            return unit.shown
-    if unit.name in ("lambda_handler", "on_message"):
-        return unit.shown
-    if unit.params and unit.params[0].arg == "request" and any(isinstance(n, ast.Attribute) and n.attr in ("POST", "body") for n in unit.nodes):
-        return unit.shown  # a Django view
-    for other in project.units(unit.path):  # gr.ChatInterface(fn=answer)
-        for call in other.calls:
-            if last_of(_callee(call.func)) in ("ChatInterface", "submit", "click") and any(
-                isinstance(v, ast.Name) and v.id == unit.name for v in [*call.args[:1], *(k.value for k in call.keywords if k.arg == "fn")]
-            ):
+class WaysIn:
+    """Routes, bot handlers and jobs, and the calls that lead from them to an agent."""
+
+    def __init__(self, project: Project) -> None:
+        self.project = project
+        self._referred: dict[int, str] | None = None
+        self._names: dict[int, str] = {}
+        self._chains: dict[int, list[Chain]] = {}
+
+    def handler(self, unit: Unit) -> str:
+        """``"POST /chat"`` for a route, the function's name for a bot or widget handler, ``""`` for others."""
+        if id(unit) not in self._names:
+            self._names[id(unit)] = self._handler(unit) if unit.name else ""
+        return self._names[id(unit)]
+
+    def _handler(self, unit: Unit) -> str:
+        for decorator in unit.decorators:
+            receiver, _, last = _callee(decorator).rpartition(".")
+            if last in _ROUTES and (receiver or last == "api_view"):
+                given = decorator.args[0] if isinstance(decorator, ast.Call) and decorator.args else None
+                listed = keyword_of(decorator, "methods") if isinstance(decorator, ast.Call) else None
+                return _shown(last, given, listed) or unit.shown
+            if last in _BOT_EVENTS and _BOT_RECEIVER_RE.match(last_of(receiver)):
                 return unit.shown
-    return ""
+            if last == "command" and not is_command_line(unit):
+                return unit.shown
+        referred = self._by_reference().get(id(unit), "")
+        if referred or unit.name in ("lambda_handler", "on_message"):
+            return referred or unit.shown
+        first = unit.params[0].arg if unit.params else ""
+        reads = first == "request" and any(isinstance(n, ast.Attribute) and n.attr in _REQUEST_READS and name_of(n.value) == first for n in unit.nodes)
+        return unit.shown if reads else ""  # a Django view, or a plain ASGI handler
+
+    def _by_reference(self) -> dict[int, str]:
+        """Handlers named in a call: ``add_api_route("/chat", chat)``, ``MessageHandler(filters.TEXT, on_text)``."""
+        if self._referred is not None:
+            return self._referred
+        self._referred = {}
+        for path, content in self.project.sources.items():
+            for unit in self.project.units(path) if _BY_REFERENCE_RE.search(content) else ():
+                for call in unit.calls:
+                    last = last_of(_callee(call.func))
+                    if not _BY_REFERENCE_RE.fullmatch(f"{last}("):
+                        continue
+                    for value in [*call.args[:4], *(k.value for k in call.keywords if k.arg in ("fn", "view_func", "endpoint", "handler", "callback"))]:
+                        target = self.project.resolve(path, value, unit.owner, unit) if isinstance(value, (ast.Name, ast.Attribute)) else None
+                        if target is None or not target.name:
+                            continue
+                        shown = ""
+                        if last in _ADDRESSED:
+                            verb = {"add_post": "post", "add_get": "get"}.get(last, "")
+                            shown = _shown(verb, call.args[0] if call.args else None, keyword_of(call, "methods"))
+                        self._referred.setdefault(id(target), shown or target.shown)
+        return self._referred
+
+    def chains(self, site: Site) -> Iterator[Chain]:
+        """Every way to the agent, as calls: from a handler, or from a function nobody else calls."""
+        if id(site.unit) not in self._chains:
+            self._chains[id(site.unit)] = ways_in(site.unit, site.call, self.project.callers, lambda unit: bool(self.handler(unit)))
+        for chain in self._chains[id(site.unit)]:
+            yield [*chain[:-1], (site.unit, site.call)]
 
 
-def chains_to(project: Project, site: Site) -> list[Chain]:
-    return ways_in(site.unit, site.call, project.callers, lambda unit: bool(handler_name(project, unit)))
+def _shown(verb: str, address: ast.expr | None, methods: ast.expr | None) -> str:
+    """``POST /chat``, or "" when the address is not plain enough to show."""
+    if not (isinstance(address, ast.Constant) and isinstance(address.value, str)):
+        return ""
+    named = strings_in(methods) if methods is not None else []
+    if verb in ("", "route", "api_route", "api_view"):
+        verb = named[0] if named else ""
+    where = "/" + address.value.lstrip("/")
+    return f"{label(verb.upper(), '')} {where}".strip() if _ROUTE_RE.fullmatch(where) else ""
 
 
 def matched_arguments(target: Unit, call: ast.Call) -> Iterator[tuple[str, ast.expr]]:

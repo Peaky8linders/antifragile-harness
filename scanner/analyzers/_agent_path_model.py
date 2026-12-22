@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
 from scanner.analyzers._agent_common import listed
@@ -43,6 +43,26 @@ class AgentPath:
     line: int
     tools: list[str] = field(default_factory=list)
     metrics: dict[str, Evidence] = field(default_factory=dict)
+    agent: tuple[str, int] = ("", 0)  # where the agent runs
+
+
+@dataclass(frozen=True, order=True)
+class Place:
+    """Something that looks like an agent, with the reason why no path leads to it."""
+
+    path: str
+    line: int
+    why: str = field(default="", compare=False)
+
+
+@dataclass
+class Reading:
+    """What one language's reader found."""
+
+    paths: list[AgentPath] = field(default_factory=list)
+    more: int = 0  # paths counted but not read
+    open: list[Place] = field(default_factory=list)
+    known: set[str] = field(default_factory=set)  # files whose agents, or whose lack of one, are settled
 
 
 @dataclass(frozen=True)
@@ -51,12 +71,23 @@ class Applicability:
 
     applies: bool
     reason: str
-    followed: bool = True  # False: an agent framework is there, but no way to the agent was found
+    not_followed: list[Place] = field(default_factory=list)
+
+
+_EXPOSED = {"D": 0, "I": 1}
+
+
+def exposure(path: AgentPath) -> tuple:
+    """Sorts the path an outsider can use most to the top."""
+    values = {name: evidence.value for name, evidence in path.metrics.items()}
+    steered = _EXPOSED.get(values["LC"], 2)
+    lasting = steered < 2 and values["CP"] == "C"
+    return not lasting, steered, -sum(v != "X" for v in values.values()), path.file_path, path.line, path.agent
 
 
 def path_id(path: str, name: str) -> str:
     """``app/api.py:POST-/chat``: the same for every run over the same code."""
-    return ":".join(re.sub(r"[^\w./-]+", "-", part).strip("-")[:120] for part in (path, name))
+    return ":".join(re.sub(r"[^\w./-]+", "-", part, flags=re.ASCII).strip("-")[:120] or "path" for part in (path, name))
 
 
 def ask(note: str) -> Evidence:
@@ -173,33 +204,82 @@ def tests_judge(writers: set[str]) -> str:
 
 @dataclass(frozen=True)
 class Text:
-    """Where a piece of text came from: D(irect), I(ndirect), S(earch index) or T(erminal)."""
+    """Where a piece of text came from: D(irect), I(ndirect), S(earch index), T(erminal) or an earlier turn (H).
+
+    ``history``: a request brings earlier turns with it. ``loaded``: where the code loads them itself.
+    """
 
     kind: str
     path: str
     line: int
     what: str
     history: bool = False
+    loaded: tuple[str, int] | None = None
 
 
-_RANK = {"D": 4, "I": 3, "S": 2, "T": 1}
+_RANK = {"D": 4, "I": 3, "S": 2, "T": 1, "H": 0}
+# A list of turns by its name. A `thread` or `conversation` is as often only its id.
+HISTORY_RE = re.compile(r"messages|msgs|(?:ui_?|chat_?|message_?|conversation_?)?(?:history|messages)|transcript|turns", re.IGNORECASE)
 
 
 def stronger(a: Text | None, b: Text | None) -> Text | None:
     if a is None or b is None:
         return a or b
     if a.kind == b.kind:
-        return b if b.history and not a.history else a
-    return a if _RANK[a.kind] > _RANK[b.kind] else b
+        best = b if b.history and not a.history else a
+    else:
+        best = a if _RANK[a.kind] > _RANK[b.kind] else b
+    return best if best.loaded or not (a.loaded or b.loaded) else replace(best, loaded=a.loaded or b.loaded)
 
 
-def control(text: Text | None, tool: Text | None) -> Evidence:
-    """LC: from the text the agent is given, and from what its tools read."""
+@dataclass
+class Parts:
+    """What an expression is made of: names, and text that comes from somewhere."""
+
+    names: list[tuple[str, bool]] = field(default_factory=list)  # a name, and whether a list of earlier turns is read from it
+    texts: list[Text] = field(default_factory=list)
+
+
+def strongest(parts: Parts, known: dict[str, Text]) -> Text | None:
+    """The strongest kind of text in an expression, given what the names in it hold."""
+    found: Text | None = None
+    for text in parts.texts:
+        found = stronger(found, text)
+    for name, turns in parts.names:
+        held = known.get(name)
+        if held is not None and (held is not found or turns):
+            found = stronger(found, replace(held, history=True) if turns and held.kind == "D" else held)
+    return found
+
+
+def spread(steps: list[tuple[set[str], Parts]], known: dict[str, Text]) -> dict[str, Text]:
+    """``known`` names, and every name their text is passed on to. ``steps``: the names each statement sets, and from what."""
+    known = dict(known)
+    for _ in range(3):
+        changed = False
+        for targets, parts in steps:
+            text = strongest(parts, known)
+            for target in targets if text else ():
+                best = stronger(known.get(target), text)
+                if best is not None and best is not known.get(target) and best != known.get(target):
+                    known[target] = best
+                    changed = True
+        if not changed:
+            break
+    return known
+
+
+APPROVED = " A person approves some of its calls. That belongs in the CVSS vector, as User Interaction."
+
+
+def control(text: Text | None, tool: Text | None, approved: bool = False) -> Evidence:
+    """LC: from the text the agent is given, and from what its tools read. An approval does not change it (section 5.3)."""
+    note = APPROVED if approved else ""
     if text and text.kind == "D":
-        return Evidence("D", direct(text.what, tool.what if tool else ""), text.path, text.line)
+        return Evidence("D", direct(text.what, tool.what if tool else "") + note, text.path, text.line)
     source = text if text and text.kind == "I" else tool
     if source:
-        return Evidence("I", indirect(source.what), source.path, source.line)
+        return Evidence("I", indirect(source.what) + note, source.path, source.line)
     return ask({"T": TERMINAL, "S": SEARCH_INDEX}.get(text.kind if text else "", WHO_WRITES))
 
 

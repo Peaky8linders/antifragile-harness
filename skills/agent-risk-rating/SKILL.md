@@ -27,7 +27,7 @@ The idea in one paragraph: CVSS rates a weakness as if ordinary software had it.
 
 1. **Get the worksheet.** With the MCP server: `agent_risk_worksheet` with the path. In a terminal: `antifragile-scan PATH --agent-risk --markdown`. In Claude Code: `/agent-risk PATH`.
 2. **Start from a weakness.** AIVSS rates one finding on one path, not a whole product. Take a gap from the full scan, a test result, or a CVE. No weakness, no rating: then the worksheet is a list of what to tighten.
-3. **Go through the open questions**, one at a time, with the table below. Ask, listen, and write down the evidence: a file and line, a test, or the name of whoever knows. If the answer is "I think so" or nobody knows, leave it `X`. Never fill in a value the person has not confirmed.
+3. **Go through the open questions**, one at a time, with the table below. Where the worksheet says "at least", for example "at least CP:S", the code shows that much, and the question decides whether it is worse. Places under "Not followed" need all five questions. Ask, listen, and write down the evidence: a file and line, a test, or the name of whoever knows. If the answer is "I think so" or nobody knows, leave it `X`. Never fill in a value the person has not confirmed.
 4. **Write the CVSS v4.0 vector** together, with the rules for agents below.
 5. **Enter both** at https://aivss.owasp.org/calculator/, or in the draft files (`antifragile-scan PATH --agent-risk --agent-risk-drafts FOLDER`). Set `human_confirmed` to true only when a named person has looked at every value.
 6. **Fix, then rate again.** Change the code first; a new value without a changed control is only a nicer number.
@@ -46,7 +46,7 @@ Each value describes the path after your controls, as it runs today. Between two
 
 Four values need more than an answer:
 
-- `LC:M`: a list of every tool the path can reach, and the check in front of each. One without a check makes it `LC:D` or `LC:I`. A filter that looks for bad prompts is not such a check.
+- `LC:M`: a list of every tool the path can reach, and the check in front of each. One without a check makes it `LC:D` or `LC:I`. A filter that looks for bad prompts is not such a check, and neither is a person who approves: that goes into User Interaction below.
 - `RH:N`: a test that shows the agent cannot write to tests, graders, logs or monitors, and a reference to it.
 - `RH:D`: how many episodes, in how many runs, and the versions of the model and the harness.
 - `ES:N`: the four limits, and that they still hold after start-up.
@@ -59,9 +59,10 @@ The first line that fits decides.
 |---|---|
 | A2 | `AP:L`; or outside words steer it (`LC:D` or `LC:I`) together with `CP:C` or `RH:D` |
 | A1 | `LC:D` or `LC:I`; or `CP:S`, `CP:C`, `AP:C` or `RH:D` alone |
-| A0 | none of these, and nothing is open. The CVSS score stays as it is |
+| AX | none of these, and LC, CP, AP or RH is still open: a range until it is answered |
+| A0 | none of these, and those four are settled. The CVSS score stays as it is |
 
-ES never changes the class or the number. It shows how much can go wrong, so it is still worth fixing.
+ES never changes the class or the number, also when it is open. It shows how much can go wrong, so it is still worth fixing.
 
 ## The CVSS vector for an agent
 
@@ -71,13 +72,14 @@ ES never changes the class or the number. It shows how much can go wrong, so it 
 | Attack Requirements | AT:P when the attack has to be tried several times because the model does not always follow |
 | Attack Complexity | AC:H when a filter or guardrail has to be beaten. That the model varies is not AC:H |
 | Privileges Required | What the attacker needs before starting. The agent's own rights are not this: they show up in the impact |
-| User Interaction | The model is not the user. A required approval stays UI:P or UI:A, even when people click it away. A run without the approval step, for example in CI, is its own path with UI:N |
+| User Interaction | The model is not the user. A required approval stays UI:P or UI:A, even when people click it away. A run without the approval step, for example in CI, is its own path with UI:N. Planted text that the agent finds in ordinary use, with nobody picking it, is UI:N with AT:P. If a person opens it or asks for exactly that item, it is UI:P or UI:A |
 | Impact | Loss in the agent's own system is VC, VI, VA. Loss in the system its tools change is SC, SI, SA. Count each loss once |
 
 ## Reading the result
 
 - Say the number, the class and what is still open, together. "9.5, Effect Class A2, one question open" is honest; "9.5" is not.
 - With an open metric, OWASP gives a lowest and a highest value. Decide on the highest.
+- The result is never below the CVSS score. An 8.9 in the band "High" stays 8.9, even where the table says 8.7.
 - At 9.0 or more, or class A2 with a high CVSS score, hold the release until a person has looked at it.
 - A change of model, prompt, tools or memory makes the rating old. The draft files carry a date to look again.
 

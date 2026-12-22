@@ -99,6 +99,78 @@ def agents_run(nodes: list[ast.AST], names: set[str]) -> set[str]:
     return run
 
 
+# ─── Whose answer goes where ────────────────────────────────────────────
+
+_MAX_NODES = 600
+
+
+def bound_in(node: ast.AST) -> Iterator[tuple[ast.expr, ast.expr]]:
+    """``(target, value)`` for each name or attribute a statement gives a value to."""
+    if isinstance(node, ast.Assign):
+        yield from ((target, node.value) for target in node.targets)
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and node.value is not None:
+        yield node.target, node.value
+    elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+        yield node.target, node.iter
+    elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+        yield node.optional_vars, node.context_expr
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("append", "extend", "insert") and node.args:
+        yield node.func.value, node.args[-1]
+
+
+def walk(node: ast.AST) -> Iterator[ast.AST]:
+    """``ast.walk`` with an end: a planted expression can be as long as the file."""
+    for count, inner in enumerate(ast.walk(node)):
+        if count > _MAX_NODES:
+            return
+        yield inner
+
+
+def names_used(node: ast.AST) -> set[str]:
+    """``x`` and ``self.x`` in an expression; ``self`` alone says nothing."""
+    out: set[str] = set()
+    for inner in walk(node):
+        if isinstance(inner, ast.Name) and inner.id not in ("self", "cls"):
+            out.add(inner.id)
+        elif isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name) and inner.value.id in ("self", "cls"):
+            out.add(f"self.{inner.attr}")
+    return out
+
+
+def holders(nodes: list[ast.AST], sources: dict[int, str]) -> dict[str, set[str]]:
+    """Which names hold whose answer. ``sources``: the id of a call → whose answer it returns."""
+    steps = []
+    for node in nodes:
+        for target, value in bound_in(node):
+            direct = {sources[id(n)] for n in walk(value) if id(n) in sources}
+            steps.append((names_used(target), names_used(value), direct))
+    held: dict[str, set[str]] = {}
+    for _ in range(3):
+        before = sum(map(len, held.values()))
+        for names, used, direct in steps:
+            whose = direct.union(*(held.get(name, ()) for name in used))
+            for name in names if whose else ():
+                held.setdefault(name, set()).update(whose)
+        if sum(map(len, held.values())) == before:
+            break
+    return held
+
+
+def handed_on(nodes: list[ast.AST], runs: list[tuple[ast.Call, str]]) -> list[tuple[ast.Call, str, str]]:
+    """``(run, giver, receiver)`` for each run of an agent that is given another agent's answer."""
+    if len({who for _call, who in runs}) < 2:
+        return []
+    sources = {id(call): who for call, who in runs}
+    held = holders(nodes, sources)
+    out = []
+    for call, receiver in runs:
+        given = [*call.args, *(k.value for k in call.keywords)]
+        whose = {sources[id(n)] for g in given for n in walk(g) if id(n) in sources and n is not call}
+        whose = whose.union(*(held.get(name, ()) for g in given for name in names_used(g))) - {receiver}
+        out += [(call, giver, receiver) for giver in sorted(whose)]
+    return out
+
+
 def _crew_sizes(tree: ast.Module) -> list[int]:
     """How many agents each crew in the file has; 2 when the code does not say."""
     sizes: list[int] = []
@@ -129,8 +201,10 @@ def python_agents_meet(ctx: AnalyzerContext) -> tuple[bool, bool]:
         nodes_of_graph: set[str] = set()
         for _name, owner, nodes in functions:
             here = agents_run(nodes, names)
-            if len(here) > 1:
-                return True, False
+            if len(here) > 1:  # two agents picked by an `if`, or asked the same question, never meet
+                here_run = [(n, who) for n in nodes if isinstance(n, ast.Call) for who in agents_run([n], names)]
+                if handed_on(nodes, here_run):
+                    return True, False
             for decorator in getattr(owner, "decorator_list", ()):
                 tool = _callee(decorator)
                 if here and _last(tool) in ("tool", "tool_plain", "function_tool") and tool.partition(".")[0] not in here:
@@ -240,4 +314,7 @@ def counted_rounds(ctx: AnalyzerContext) -> tuple[str, str] | None:
     return None
 
 
-__all__ = ["agent_names", "agents_run", "counted_rounds", "functions_of", "python_agents_meet", "python_trees", "ts_agents_meet"]
+__all__ = [
+    "agent_names", "agents_run", "bound_in", "counted_rounds", "functions_of", "handed_on", "holders", "names_used", "python_agents_meet", "python_trees",
+    "ts_agents_meet", "walk",
+]

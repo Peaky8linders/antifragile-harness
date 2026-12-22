@@ -17,6 +17,8 @@ CVSS score of a weakness when a model decides what runs next.
   what judges it, and how its MCP servers are started.
 - **What only you can answer.** One question for everything else, asked once. The new `agent-risk-rating`
   skill goes through them with you, and through the CVSS vector for an agent.
+- **Nothing is passed over.** A place that looks like an agent but cannot be followed is named, next to
+  the ones that were.
 - **A range, never a rating.** An open question counts as the worst it could be, and a person confirms the
   values. `--agent-risk-drafts FOLDER` writes files for OWASP's calculator with the CVSS vector left empty,
   and never replaces a file that is already there.
@@ -46,7 +48,8 @@ label OWASP AIVSS 1.0 asks for on every finding.
 - **`agentops` or Semantic Kernel next to one agent** no longer reads as an unmonitored swarm.
 - **A limit written as `max_turns`, `request_limit` or `stepCountIs`** is recognised.
 - **Agents that meet are found by what the code does.** Two agents count as working together when one gets
-  the other's answer, is its tool, or is another step of the same graph. A crew of one is one agent.
+  the other's answer, is its tool, or is another step of the same graph. A crew of one is one agent, and
+  two agents of which an `if` picks one never meet.
 - **A counted loop is a step limit.** `for _ in range(8)` around the model call and its tools ends the run.
   The same loop around a single call only retries it and still does not count.
 - **A hook that evaluates text it is given** is labelled ASI05 (unexpected code execution), one that

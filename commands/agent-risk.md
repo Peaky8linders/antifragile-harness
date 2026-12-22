@@ -10,7 +10,7 @@ How bad would it be if somebody steered the agent in this product? OWASP AIVSS 1
 
 1. If the scanner MCP server is connected, call `agent_risk_worksheet(path="$1")` (default path: the current folder); its concise answer is the whole worksheet. Otherwise run `uvx --system-certs --python ">=3.14" --from "${CLAUDE_PLUGIN_ROOT}" antifragile-scan "$1" --agent-risk --markdown`.
 2. If it says OWASP AIVSS does not apply, give the reason and stop. That is a normal answer, not an error.
-3. Otherwise report, in this order: how many ways lead into the agent, the most exposed one with its file and line, and the first two or three things under **What would lower this**. Say that the numbers are a range, and why.
+3. Otherwise report, in this order: how many ways lead into the agent, the most exposed one with its file and line, any file under **Not followed**, and the first two or three things under **What would lower this**. Say that the numbers are a range, and why.
 4. Offer to go through **Still open** together, one question at a time, with the `agent-risk-rating` skill. Never answer a question for the person, and never guess a value from the product's name or documentation.
 5. If they want files for OWASP's calculator: `--agent-risk-drafts FOLDER` writes one per path. The CVSS vector in them is empty on purpose.
 
