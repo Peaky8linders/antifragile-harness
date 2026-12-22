@@ -35,6 +35,7 @@ from scanner.analyzers._agent_path_model import (
     limits,
     memory_tools,
     newest,
+    path_id,
     set_elsewhere,
     starts_another,
     stronger,
@@ -433,7 +434,7 @@ def typescript_paths(ctx: AnalyzerContext) -> tuple[list[AgentPath], set[str]]:
         if (entry.path, name) in paths or any(span.holds(start) for span in inside):
             continue  # an agent only another agent starts belongs to that path; one start is one path
         paths[entry.path, name] = AgentPath(
-            path_id=re.sub(r"[^\w./-]+", "-", f"{entry.path}:{name}").strip("-")[:120],
+            path_id=path_id(entry.path, name),
             entry=name, file_path=entry.path, line=entry.line, tools=reader.tools[:12],
             metrics={"LC": reader.lc(), "CP": reader.cp(), "AP": reader.ap(), "RH": reader.rh(), "ES": reader.es()},
         )

@@ -51,6 +51,12 @@ class Applicability:
 
     applies: bool
     reason: str
+    followed: bool = True  # False: an agent framework is there, but no way to the agent was found
+
+
+def path_id(path: str, name: str) -> str:
+    """``app/api.py:POST-/chat``: the same for every run over the same code."""
+    return ":".join(re.sub(r"[^\w./-]+", "-", part).strip("-")[:120] for part in (path, name))
 
 
 def ask(note: str) -> Evidence:

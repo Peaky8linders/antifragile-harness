@@ -39,7 +39,10 @@ def agent_paths(ctx: AnalyzerContext) -> tuple[Applicability, list[AgentPath]]:
     paths: list[AgentPath] = []
     settled: set[str] = set()
     for read in (python_paths, typescript_paths):
-        found, no_agent = read(ctx)
+        try:
+            found, no_agent = read(ctx)
+        except RecursionError:  # code nested to break readers; the question below still gets asked
+            continue
         paths += found
         settled |= no_agent
     paths.sort(key=lambda p: (p.file_path, p.line, p.entry))
@@ -73,7 +76,7 @@ def _not_followed(ctx: AnalyzerContext, settled: set[str]) -> tuple[Applicabilit
             f"`{path}` uses an agent framework, but the way from an entry point to the agent could not be followed. "
             "If no model output picks the next step there, AIVSS does not apply."
         )
-        return Applicability(True, reason), [found]
+        return Applicability(True, reason, followed=False), [found]
     return None
 
 
