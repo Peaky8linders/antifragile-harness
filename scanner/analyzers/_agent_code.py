@@ -29,6 +29,7 @@ AGENT_MAKERS = frozenset({
     "Agent", "LlmAgent", "SequentialAgent", "LoopAgent", "ParallelAgent", "CodeAgent", "ToolCallingAgent", "AssistantAgent",
     "ConversableAgent", "ChatCompletionAgent", "FunctionAgent", "ReActAgent", "AgentExecutor", "create_react_agent", "create_agent",
     "create_tool_calling_agent", "create_openai_tools_agent", "create_openai_functions_agent", "initialize_agent",
+    "create_deep_agent",
 })
 RUNS = frozenset({
     "run", "run_sync", "run_async", "run_stream", "run_streamed", "arun", "invoke", "ainvoke", "stream", "astream", "kickoff",

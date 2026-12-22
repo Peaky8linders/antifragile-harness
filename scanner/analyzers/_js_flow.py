@@ -780,6 +780,9 @@ def _in_expression(code: str, at: int) -> bool:
     return bool(_EXPRESSION_BEFORE_RE.search(code, max(0, at - 16), at))
 
 
+_CHAINED_RE = re.compile(r"\s{1,200}\??\.\s{0,10}[A-Za-z_$]")  # `flow` on one line, `.compile()` on the next
+
+
 def _expression_end(text: str, start: int, pairs: dict[int, int] | None = None) -> int:
     """Index where the expression that starts at ``start`` ends: its statement's end, or a closing bracket."""
     depth = 0
@@ -810,7 +813,7 @@ def _expression_end(text: str, start: int, pairs: dict[int, int] | None = None) 
             j = i - 1
             while j >= start and text[j] in " \t\r":
                 j -= 1
-            if j < start or text[j] not in "=+.?:(":
+            if (j < start or text[j] not in "=+.?:(") and not _CHAINED_RE.match(text, i):
                 break  # the line does not continue the expression
         i += 1
     return min(i, n)
@@ -873,23 +876,27 @@ def ssrf_line(source: str) -> tuple[int, str] | None:
 _IMPORT_SPECIFIER_RE = re.compile(r"""(?:\bfrom|\brequire\s*\(|\bimport\s*\(|\bimport)\s*['"](\.{1,2}/[^'"]+)['"]""")
 
 
+def resolve_import(path: str, specifier: str, known_paths: set[str]) -> str | None:
+    """The project file that a relative import in ``path`` names, or None."""
+    parts = path.split("/")[:-1]
+    for piece in specifier.split("/"):
+        if piece == "..":
+            if parts:
+                parts.pop()
+        elif piece not in {".", ""}:
+            parts.append(piece)
+    base = "/".join(p for p in parts if p)
+    # TypeScript sources are imported as `./x.js`; try the source spellings too.
+    stem = re.sub(r"\.(?:[cm]?js|jsx)$", "", base)
+    options = [base, *(f"{stem}{ext}" for ext in JS_EXTENSIONS), *(f"{stem}/index{ext}" for ext in JS_EXTENSIONS)]
+    return next((option for option in options if option in known_paths), None)
+
+
 def local_imports(path: str, source: str, known_paths: set[str]) -> list[str]:
     """Project files that ``path`` imports by a relative specifier (`./http`, `../lib/net.js`)."""
-    folder = path.rsplit("/", 1)[0] if "/" in path else ""
     found: list[str] = []
     for specifier in _IMPORT_SPECIFIER_RE.findall(strip_comments(source)):
-        parts = [p for p in folder.split("/") if p]
-        for piece in specifier.split("/"):
-            if piece == "..":
-                if parts:
-                    parts.pop()
-            elif piece not in {".", ""}:
-                parts.append(piece)
-        base = "/".join(parts)
-        # TypeScript sources are imported as `./x.js`; try the source spellings too.
-        stem = re.sub(r"\.(?:[cm]?js|jsx)$", "", base)
-        options = [base, *(f"{stem}{ext}" for ext in JS_EXTENSIONS), *(f"{stem}/index{ext}" for ext in JS_EXTENSIONS)]
-        match = next((option for option in options if option in known_paths), None)
+        match = resolve_import(path, specifier, known_paths)
         if match and match != path and match not in found:
             found.append(match)
     return found
