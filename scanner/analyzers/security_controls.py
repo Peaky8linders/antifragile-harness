@@ -16,8 +16,10 @@ from scanner.analyzers._base import (
     Finding,
     _cached_ast,
     any_file_contains,
+    bounded_search,
     has_file,
     is_test_path,
+    one_pass,
     parse_python_classes,
     product_files,
     search_code_files,
@@ -49,7 +51,7 @@ _SECRET_PLACEHOLDER_RE = re.compile(
 )
 
 
-_ASSIGNED_LITERAL_RE = re.compile(r"""[=:]\s*(['"])([^'"]*)\1""")
+_ASSIGNED_LITERAL_RE = re.compile(r"""[=:]\s*(['"])([^'"]{0,2000})\1""")
 # A value made only of lowercase words joined by _ - . is an identifier (an enum
 # value, a config key such as "security_hub_api_key"), not a credential: real
 # secrets carry digits, mixed case or random characters.
@@ -107,7 +109,7 @@ def _search_code_or_manifest(ctx: AnalyzerContext, pattern: str) -> list[tuple[s
     """
     results = search_code_files(ctx, pattern, mask_strings=False)
     try:
-        compiled = re.compile(pattern, re.IGNORECASE)
+        compiled = re.compile(one_pass(pattern), re.IGNORECASE)
     except re.error:
         return results
     seen = {path for path, _ in results}
@@ -115,7 +117,7 @@ def _search_code_or_manifest(ctx: AnalyzerContext, pattern: str) -> list[tuple[s
         if path in seen or path.replace("\\", "/").rsplit("/", 1)[-1].lower() not in _MANIFEST_NAMES:
             continue
         for line in content.split("\n"):
-            if compiled.search(line):
+            if bounded_search(compiled, line):
                 results.append((path, line.strip()[:200]))
                 break
     return results
@@ -343,9 +345,10 @@ def analyze_security_controls(ctx: AnalyzerContext) -> AnalyzerResult:
 
     # 8. Hardcoded secrets — line-aware (up to 3 sites per pattern, redacted snippet).
     secret_patterns = [
-        (r"""['"](?:sk-|pk_|AKIA|ghp_|gho_|glpat-)[A-Za-z0-9]{10,}['"]""", "Potential API key literal"),
-        (r"""password\s*=\s*['"][^'"]{8,}['"]""", "Hardcoded password"),
-        (r"""(?:api_key|secret_key|access_token)\s*=\s*['"][^'"]{8,}['"]""", "Hardcoded secret"),
+        # A long key (a one-line PEM, a signed token) counts before its closing quote is in sight.
+        (r"""['"](?:sk-|pk_|AKIA|ghp_|gho_|glpat-)(?:[A-Za-z0-9]{10,250}['"]|[A-Za-z0-9]{250})""", "Potential API key literal"),
+        (r"""password\s*=\s*['"](?:[^'"]{8,250}['"]|[^'"]{250})""", "Hardcoded password"),
+        (r"""(?:api_key|secret_key|access_token)\s*=\s*['"](?:[^'"]{8,250}['"]|[^'"]{250})""", "Hardcoded secret"),
     ]
     for pat, desc in secret_patterns:
         line_matches = search_files_with_lines(ctx, pat)

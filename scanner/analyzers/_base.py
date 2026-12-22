@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import structlog
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from scanner.agent_files import CodingAgentFiles
 
@@ -69,6 +69,12 @@ class Finding(BaseModel):
     line_number: int | None = Field(default=None, ge=1)
     matched_pattern: str = Field(default="", max_length=200)
     severity: str = Field(default="", max_length=16)
+
+    @field_validator("id", "title", "description", "file_path", "evidence_snippet", "matched_pattern", mode="before")
+    @classmethod
+    def _writable(cls, value: Any) -> Any:
+        """Half a character (``\\ud800`` in a JSON file) cannot be written to a report."""
+        return value.encode("utf-8", "replace").decode("utf-8") if isinstance(value, str) else value
 
 
 class AnalyzerResult(BaseModel):
@@ -190,6 +196,17 @@ def product_files(ctx: AnalyzerContext) -> list[tuple[str, str]]:
 _PREFILTER_UNSAFE = ("(?!", "(?<!", "\\A", "\\Z", "(?>", "*+", "++", "?+", "}+")
 _MIN_LITERAL_LENGTH = 2
 _MAX_ALTERNATIVES = 64
+# 3. **Long lines in windows.** ``aws.*secrets.*manager`` takes time that grows
+#    with the cube of a line that repeats its first two words: 5 seconds for
+#    6,000 characters, and a scanned file may hold 2 MB on one line. Minified
+#    bundles have such lines and a planted file can. A line longer than this is
+#    matched in overlapping windows, so the time grows with the file and no
+#    more. A match longer than half a window can be missed there; words that far
+#    apart on one line were not evidence of anything.
+_LONG_LINE = 600
+# What a match may need to see beyond its last character. Where a window cuts the
+# text, such a match is left to the next window, which holds it whole.
+_LOOKS_AHEAD = ("$", "\\b", "\\B", "\\Z", "(?!", "(?=")
 _REPEAT_OPS = frozenset({"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"})
 # Zero-width nodes: they consume nothing, so a literal run continues across them.
 _ZERO_WIDTH_OPS = frozenset({"AT", "ASSERT", "ASSERT_NOT"})
@@ -223,6 +240,60 @@ def _fold(text: str) -> str:
 
 
 fold_text = _fold
+
+
+def has_long_line(text: str) -> bool:
+    """True when some line of ``text`` is matched in windows (see ``_LONG_LINE``)."""
+    return len(text) > _LONG_LINE and max(map(len, text.split("\n"))) > _LONG_LINE
+
+
+def _search_windows(
+    compiled: re.Pattern[str], text: str, begin: int = 0, limit: int | None = None
+) -> re.Match[str] | None:
+    """The first match in ``text[begin:limit]``, one long line, read in overlapping windows."""
+    looks_ahead = any(token in compiled.pattern for token in _LOOKS_AHEAD)
+    limit = len(text) if limit is None else limit
+    for start in range(begin, limit, _LONG_LINE // 2):
+        end = min(start + _LONG_LINE, limit)
+        at = start
+        for _ in range(20):
+            match = compiled.search(text, at, end)
+            if match is None:
+                break
+            if not looks_ahead or end == limit:
+                return match
+            # The window's edge is not the edge of a word or of the line, and what a
+            # `(?!...)` excludes may stand just behind it: look again with more text.
+            far = min(match.start() + 4 * _LONG_LINE, limit)
+            sure = compiled.match(text, match.start(), far)
+            if sure and (sure.end() < far or far == limit):
+                return sure
+            at = match.start() + 1
+        if end >= limit:
+            break
+    return None
+
+
+def bounded_search(compiled: re.Pattern[str], text: str) -> re.Match[str] | None:
+    """``compiled.search(text)`` in time that grows with the text, however its lines are built.
+
+    For patterns written for ordinary code (``stripe.*refunds``) and run over text
+    from a scanned file. Ordinary lines are searched as they are, together; only a
+    long line is read in windows.
+    """
+    if not has_long_line(text):
+        return compiled.search(text)
+    ordinary = line = 0
+    while line <= len(text):
+        end = text.find("\n", line)
+        end = len(text) if end == -1 else end
+        if end - line > _LONG_LINE:
+            match = (compiled.search(text, ordinary, line) if ordinary < line else None) or _search_windows(compiled, text, line, end)
+            if match:
+                return match
+            ordinary = end + 1
+        line = end + 1
+    return compiled.search(text, ordinary) if ordinary < len(text) else None
 
 
 def _strength(requirement: _Requirement) -> tuple[int, int]:
@@ -314,13 +385,121 @@ def may_contain_match(clauses: Clauses, folded_text: str) -> bool:
     )
 
 
+def _pieces(pattern: str) -> list[list[str]]:
+    """Top-level alternatives of a pattern, each as ``[piece, wildcard, piece, ...]``.
+
+    The wildcards are the ``.*`` and ``.*?`` outside every group.
+    """
+    branches: list[list[str]] = [[""]]
+    depth = index = 0
+    in_class = False
+    while index < len(pattern):
+        char = pattern[index]
+        size = 1
+        if char == "\\":
+            size = 2
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+            # `[]...]` and `[^]...]`: a bracket in first place is a member
+            size = 3 if pattern.startswith("[^]", index) else 2 if pattern.startswith("[]", index) else 1
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "|" and not depth:
+            branches.append([""])
+            index += 1
+            continue
+        elif not depth and pattern.startswith(".*", index) and pattern[index + 2:index + 3] != "+":
+            wildcard = pattern[index:index + (3 if pattern.startswith(".*?", index) else 2)]
+            branches[-1] += [wildcard, ""]
+            index += len(wildcard)
+            continue
+        branches[-1][-1] += pattern[index:index + size]
+        index += size
+    return branches
+
+
+def _is_plain(piece: str) -> bool:
+    """A piece whose first match ends as early as any could.
+
+    Nothing in it repeats or is optional, and no alternative starts another
+    (``foobar|foo``): the piece then never holds text that what follows needs.
+    """
+    def plain(sequence: Any) -> bool:
+        for op, arg in sequence:
+            name = str(op)
+            if name == "BRANCH":
+                written = [[value for kind, value in alternative if str(kind) == "LITERAL"] for alternative in arg[1]]
+                if any(len(text) != len(alternative) for text, alternative in zip(written, arg[1], strict=True)):
+                    return False
+                if any(one is not other and other[:len(one)] == one for one in written for other in written):
+                    return False
+            elif name == "SUBPATTERN":
+                if not plain(arg[3]):
+                    return False
+            elif name not in ("LITERAL", "NOT_LITERAL", "IN", "ANY", "AT"):
+                return False
+        return True
+
+    try:
+        return bool(piece) and plain(_regex_parser.parse(piece.lower()))
+    except Exception:  # noqa: BLE001 - a CPython internal, or a piece that is no pattern by itself
+        return False
+
+
+@lru_cache(maxsize=4096)
+def one_pass(pattern: str) -> str:
+    """``pattern`` with every ``A.*B.*C`` written so that it gives up after one try per ``A``.
+
+    When ``A`` and ``B`` are found and no ``C`` follows, the engine goes back to
+    the next ``B``, and the next, although less text follows each of them. On a
+    line that repeats ``A B`` that is the cube of its length. An atomic group
+    keeps the first ``B``. Which lines match stays the same, because only a
+    ``B`` that is plain text is kept (see :func:`_is_plain`).
+    """
+    if pattern.count(".*") < 2 or "(?i" in pattern or "(?x" in pattern:
+        return pattern
+    rebuilt: list[str] = []
+    for parts in _pieces(pattern):
+        between = parts[2:-1:2]
+        if between and all(_is_plain(piece) for piece in between):
+            parts = [parts[0], *(f"(?>.*?{piece})" for piece in between), *parts[-2:]]
+        rebuilt.append("".join(parts))
+    return "|".join(rebuilt)
+
+
+def on_a_long_line(pattern: str, flags: int, text: str) -> str:
+    """The first long line of ``text`` that holds the parts of ``pattern`` in order, however far apart.
+
+    Windows miss a match longer than half of one. That is right for evidence, and
+    wrong for a safeguard whose absence is reported: there, look for each part
+    after the one before it.
+    """
+    for line in text.split("\n"):
+        if len(line) <= _LONG_LINE:
+            continue
+        for parts in _pieces(pattern):
+            position = 0
+            for piece in filter(None, parts[::2]):
+                match = _search_windows(re.compile(piece, flags), line, position)
+                if match is None:
+                    break
+                position = match.end()
+            else:
+                return line
+    return ""
+
+
 class _SearchPlan:
     """A compiled detector pattern with its two exact shortcuts."""
 
     __slots__ = ("compiled", "prefilter", "literals")
 
     def __init__(self, pattern: str, flags: int) -> None:
-        self.compiled: re.Pattern[str] = re.compile(pattern, flags)
+        self.compiled: re.Pattern[str] = re.compile(one_pass(pattern), flags)
         self.prefilter: re.Pattern[str] | None = (
             None
             if any(token in pattern for token in _PREFILTER_UNSAFE)
@@ -355,7 +534,7 @@ class _Corpus:
     fastest CPython has.
     """
 
-    __slots__ = ("paths", "index", "starts", "ends", "data", "_files", "_candidates")
+    __slots__ = ("paths", "index", "starts", "ends", "data", "_files", "_candidates", "_long")
 
     def __init__(self, parts: list[tuple[str, str]]) -> None:
         self.paths = [path for path, _ in parts]
@@ -373,8 +552,16 @@ class _Corpus:
             offset += 1
         # Literals never contain a newline, so none can straddle two files.
         self.data = b"\n".join(blobs)
+        self._long: dict[str, bool] = {}
         self._files: dict[bytes, frozenset[int]] = {}
         self._candidates: dict[tuple[tuple[bytes, ...], ...], frozenset[str]] = {}
+
+    def has_long_line(self, path: str, lines: list[str]) -> bool:
+        """Whether one of the file's ``lines`` has to be matched in windows; asked once per file."""
+        long = self._long.get(path)
+        if long is None:
+            long = self._long[path] = max(map(len, lines), default=0) > _LONG_LINE
+        return long
 
     def _files_with(self, literal: bytes) -> frozenset[int]:
         hit = self._files.get(literal)
@@ -494,6 +681,12 @@ def _matching_lines(
     newlines, as given to ``corpus``.
     """
     search = plan.compiled.search
+    if corpus.has_long_line(path, lines):
+        for index in corpus.candidate_lines(path, plan.literals) if plan.literals else range(len(lines)):
+            line = lines[index]
+            if search(line) if len(line) <= _LONG_LINE else _search_windows(plan.compiled, line):
+                yield index
+        return
     if plan.literals:
         for index in corpus.candidate_lines(path, plan.literals):
             if search(lines[index]):
@@ -885,8 +1078,10 @@ def _safe_parse_ast(content: str) -> ast.Module | None:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
-            return ast.parse(content)
-    except (SyntaxError, ValueError, RecursionError):
+            # Some Windows editors start a file with a byte order mark; Python runs it all the same.
+            return ast.parse(content.removeprefix("\ufeff"))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # MemoryError is how CPython says that its parser's own stack is full.
         return None
 
 
@@ -905,6 +1100,22 @@ def _has_docstring(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) 
         and isinstance(node.body[0].value, ast.Constant)
         and isinstance(node.body[0].value.value, str)
     )
+
+
+def _dotted_name(node: ast.AST) -> str:
+    """`router.post` for ``@router.post(...)``. A loop: a planted name can be a thousand parts long."""
+    parts: list[str] = []
+    while len(parts) < 50:
+        if isinstance(node, ast.Call):
+            node = node.func
+        elif isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        else:
+            break
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return ".".join(reversed(parts))
 
 
 def _python_index(
@@ -949,17 +1160,7 @@ def _python_index(
                         line=node.lineno,
                     ))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                decorators = []
-                for dec in node.decorator_list:
-                    if isinstance(dec, ast.Name):
-                        decorators.append(dec.id)
-                    elif isinstance(dec, ast.Attribute):
-                        decorators.append(ast.dump(dec))
-                    elif isinstance(dec, ast.Call):
-                        if isinstance(dec.func, ast.Name):
-                            decorators.append(dec.func.id)
-                        elif isinstance(dec.func, ast.Attribute):
-                            decorators.append(dec.func.attr)
+                decorators = [name for dec in node.decorator_list if (name := _dotted_name(dec))]
                 functions.append(PythonFunction(
                     name=node.name,
                     file_path=path,
@@ -971,12 +1172,7 @@ def _python_index(
                     is_async=isinstance(node, ast.AsyncFunctionDef),
                 ))
             elif isinstance(node, ast.ClassDef):
-                bases = []
-                for base in node.bases:
-                    if isinstance(base, ast.Name):
-                        bases.append(base.id)
-                    elif isinstance(base, ast.Attribute):
-                        bases.append(f"{ast.dump(base)}")
+                bases = [name for base in node.bases if (name := _dotted_name(base))]
                 methods = sum(1 for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
                 classes.append(PythonClass(
                     name=node.name,

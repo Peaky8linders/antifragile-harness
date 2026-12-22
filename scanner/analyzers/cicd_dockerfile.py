@@ -14,8 +14,8 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-import yaml
-
+from scanner.agent_files import parse_config
+from scanner.analyzers._agent_common import as_dict, as_list, as_text
 from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
@@ -39,19 +39,18 @@ def _finding(
 
 def _analyze_gh_actions(path: str, content: str) -> list[Finding]:
     findings: list[Finding] = []
-    try:
-        doc = yaml.safe_load(content) or {}
-    except yaml.YAMLError:
+    doc = parse_config("workflow.yml", content)
+    if not isinstance(doc, dict):
         return []
+    jobs = [as_dict(job) for job in as_dict(doc.get("jobs")).values()]
 
     # Flatten all step run/name entries
     step_texts: list[str] = []
-    for job in (doc.get("jobs") or {}).values():
-        for step in (job or {}).get("steps") or []:
+    for job in jobs:
+        for step in as_list(job.get("steps")):
             if not isinstance(step, dict):
                 continue
-            step_texts.append(str(step.get("run", "")))
-            step_texts.append(str(step.get("name", "")))
+            step_texts += [as_text(step.get("run")), as_text(step.get("name"))]
     blob = "\n".join(step_texts).lower()
 
     # Only a workflow that actually exercises the code owes an adversarial
@@ -95,8 +94,7 @@ def _analyze_gh_actions(path: str, content: str) -> list[Finding]:
             file_path=path, confidence=0.9, impact="positive",
             dims=["tech_docs"], articles=["Art. 11(1)"], artifact="github_actions",
         ))
-    if doc.get("permissions") or any("permissions" in (j or {})
-                                     for j in (doc.get("jobs") or {}).values()):
+    if doc.get("permissions") or any("permissions" in job for job in jobs):
         findings.append(_finding(
             id="gha-permissions-explicit", title="Explicit permissions: key",
             description="Workflow declares least-privilege permissions explicitly.",

@@ -46,7 +46,9 @@ _MAX_UNWRAP = 8  # parentheses peeled off one expression
 
 _IDENT = r"[A-Za-z_$][\w$]*"
 # TypeScript type arguments between a name and its `(`: `get<Page>(`, `got<Record<string, X>>(`.
-_TYPE_ARGS = r"(?:\s*<[^(){};]*>)?"
+# Spans are bounded: a crafted file must not make each `<` read on to the end.
+_TYPE_ARGS = r"(?:\s{0,40}<[^(){};]{0,300}>)?"
+_CALL_OPEN = _TYPE_ARGS + r"\s{0,40}\("
 _KEYWORDS = frozenset({
     "if", "for", "while", "switch", "catch", "return", "await", "new", "typeof", "function",
     "async", "const", "let", "var", "else", "do", "try", "throw", "in", "of", "void", "delete",
@@ -60,12 +62,12 @@ _LIBRARY_CALL_RE = re.compile(
     r"(?:(?:globalThis|window|self)\s*\.\s*)?fetch"
     r"|(?:axios|got|ky|needle|superagent|undici|request)(?:\s*\.\s*(?:get|post|put|delete|patch|head|request|fetch|stream))?"
     r"|https?\s*\.\s*(?:get|request)"
-    r")" + _TYPE_ARGS + r"\s*\("
+    r")" + _CALL_OPEN
 )
 # A method on something named like an HTTP client: needs an address-like input.
 _HANDLE_CALL_RE = re.compile(
-    r"(?<![\w$])((?:this\s*\.\s*)?[\w$.]*(?:client|http|api|session|agent|axios)[\w$]*)"
-    r"\s*\??\.\s*(?:get|post|put|delete|patch|head|request|fetch)" + _TYPE_ARGS + r"\s*\(",
+    r"(?<![\w$])((?:this\s*\.\s*)?[\w$.]{0,120}(?:client|http|api|session|agent|axios)[\w$]{0,60})"
+    r"\s{0,40}\??\.\s{0,40}(?:get|post|put|delete|patch|head|request|fetch)" + _CALL_OPEN,
     re.IGNORECASE,
 )
 # Words that make an input read like an address. Shared with the Python check.
@@ -76,15 +78,16 @@ CONFIG_ROOTS = frozenset({"process", "config", "cfg", "settings", "env", "option
 _PASSTHROUGH = frozenset({"request", "req"})  # `fetch(request)`: forward the incoming request as it is
 
 # Bindings: declarations, destructuring, assignments and `for (const x of xs)`.
-_DECLARATION_RE = re.compile(rf"\b(?:const|let|var)\s+({_IDENT})\s*(?::[^=;\n]+?)?=(?!=)\s*")
-_DESTRUCTURE_RE = re.compile(r"\b(?:const|let|var)\s+\{([^}]*)\}\s*(?::[^=;\n]+?)?=(?!=)\s*")
+_DECLARATION_RE = re.compile(rf"\b(?:const|let|var)\s+({_IDENT})\s*(?::[^=;\n]{{1,300}}?)?=(?!=)\s*")
+_DESTRUCTURE_RE = re.compile(r"\b(?:const|let|var)\s+\{([^}]{0,4000})\}\s*(?::[^=;\n]{1,300}?)?=(?!=)\s*")
 _ASSIGNMENT_RE = re.compile(rf"(?<![\w$.])({_IDENT})\s*=(?![=>])")
 _FOR_OF_RE = re.compile(rf"\bfor\s*(?:await\s*)?\(\s*(?:const|let|var)\s+({_IDENT})\s+of\b\s*")
 
 # Functions: `function f(`, methods `f(...) {`, arrows `(...) =>` and `x =>`.
-_FUNCTION_RE = re.compile(rf"\bfunction\b\s*\*?\s*({_IDENT})?{_TYPE_ARGS}\s*\(")
+_FUNCTION_RE = re.compile(rf"\bfunction\b\s{{0,20}}\*?\s{{0,20}}({_IDENT})?{_CALL_OPEN}")
 _METHOD_RE = re.compile(
-    rf"(?:^|[\n;{{,])\s*(?:(?:public|private|protected|static|async|override)\s+)*({_IDENT}){_TYPE_ARGS}\s*\("
+    # Blank lines are not read here: the last of them starts the same match.
+    rf"(?:^|[\n;{{,])[^\S\n]*(?:(?:public|private|protected|static|async|override)[^\S\n]{{1,20}}){{0,4}}({_IDENT}){_CALL_OPEN}"
 )
 _SINGLE_ARROW_RE = re.compile(rf"(?<![\w$.])({_IDENT})\s*=>\s*")
 _OPEN_PAREN_RE = re.compile(r"\(")
@@ -348,12 +351,13 @@ def split_strings(text: str) -> tuple[str, list[JsString]]:
     return "".join(out), strings
 
 
-def _balanced(text: str, start: int, stop_at_comma: bool) -> int:
+def _balanced(text: str, start: int, stop_at_comma: bool, pairs: dict[int, int] | None = None) -> int:
     """Index where the bracketed run that begins at ``start`` ends.
 
     ``start`` is just after an opening bracket. With ``stop_at_comma`` the run
     also ends at a top-level comma (one argument); otherwise at the closing
-    bracket (the whole list).
+    bracket (the whole list). ``pairs`` (see :func:`_bracket_pairs`) lets it step
+    over inner brackets: walking through them made calls in calls quadratic.
     """
     depth = 0
     quote = ""
@@ -369,6 +373,9 @@ def _balanced(text: str, start: int, stop_at_comma: bool) -> int:
         elif ch in "\"'`":
             quote = ch
         elif ch in "([{":
+            if pairs is not None and i in pairs:
+                i = pairs[i] + 1
+                continue
             depth += 1
         elif ch in ")]}":
             if depth == 0:
@@ -380,13 +387,16 @@ def _balanced(text: str, start: int, stop_at_comma: bool) -> int:
     return n
 
 
-def _split_arguments(text: str, start: int) -> tuple[list[str], int]:
+_MAX_ARGUMENT_CHARS = 8_000
+
+
+def _split_arguments(text: str, start: int, pairs: dict[int, int] | None = None) -> tuple[list[str], int]:
     """The arguments of a call whose ``(`` is just before ``start``, and the index of its ``)``."""
     arguments: list[str] = []
     position = start
     while True:
-        end = _balanced(text, position, stop_at_comma=True)
-        arguments.append(text[position:end].strip())
+        end = min(_balanced(text, position, stop_at_comma=True, pairs=pairs), len(text))
+        arguments.append(text[position:min(end, position + _MAX_ARGUMENT_CHARS)].strip())
         if end >= len(text) or text[end] != ",":
             return arguments, end
         position = end + 1
@@ -508,7 +518,7 @@ class _File:
             return match.group(1) if match else ""
 
         def add(opener: int, name: str, standalone: bool, body: tuple[int, int]) -> None:
-            pieces, close = _split_arguments(text, opener + 1)
+            pieces, close = _split_arguments(text, opener + 1, self.pairs)
             params = [_bound_names(piece) for piece in pieces]
             found.setdefault(opener, _Function(name, standalone and bool(name), params, (opener, close + 1), body))
 
@@ -526,25 +536,30 @@ class _File:
             after = _BODY_AFTER_PARAMS_RE.match(text, self.close(opener))
             if after:
                 add(opener, match.group(1), False, (after.end() - 1, self.close(after.end() - 1)))
+        # Last arrow first: the body of `a => b => c` is the arrow after it, whose end is known by then.
+        arrows: list[tuple[int, int, str]] = []
         for match in _OPEN_PAREN_RE.finditer(code):
-            opener = match.start()
-            after = _ARROW_AFTER_PARAMS_RE.match(text, self.close(opener))
+            after = _ARROW_AFTER_PARAMS_RE.match(text, self.close(match.start()))
             if after:
-                add(opener, bound_name(opener), True, self._arrow_body(after.end()))
+                arrows.append((match.start(), after.end(), ""))
         for match in _SINGLE_ARROW_RE.finditer(code):
-            if match.group(1) in _KEYWORDS:
-                continue
-            at = match.start(1)
-            name = bound_name(at)
-            found.setdefault(at, _Function(
-                name, bool(name), [{match.group(1)}], (at, match.end(1)), self._arrow_body(match.end()),
-            ))
+            if match.group(1) not in _KEYWORDS:
+                arrows.append((match.start(1), match.end(), match.group(1)))
+        ends: dict[int, int] = {}
+        for at, body_start, parameter in sorted(arrows, reverse=True):
+            body = (body_start, ends[body_start]) if body_start in ends else self._arrow_body(body_start)
+            ends[at] = body[1]
+            if parameter:
+                name = bound_name(at)
+                found.setdefault(at, _Function(name, bool(name), [{parameter}], (at, at + len(parameter)), body))
+            else:
+                add(at, bound_name(at), True, body)
         return sorted(found.values(), key=lambda function: function.params_span[0])
 
     def _arrow_body(self, start: int) -> tuple[int, int]:
         if self.text.startswith("{", start):
             return start, self.close(start)
-        return start, _expression_end(self.text, start)
+        return start, _expression_end(self.text, start, self.pairs)
 
     def _link_parents(self) -> None:
         """Give each function the innermost function whose body holds it."""
@@ -614,7 +629,7 @@ class _File:
 
     def _value(self, start: int) -> str:
         if start not in self._expressions:
-            self._expressions[start] = _expression(self.text, start)
+            self._expressions[start] = _expression(self.text, start, self.pairs)
         return self._expressions[start]
 
     def _bindings(self, name: str, at: int) -> list[tuple[_Function | None, int, int]]:
@@ -765,7 +780,7 @@ def _in_expression(code: str, at: int) -> bool:
     return bool(_EXPRESSION_BEFORE_RE.search(code, max(0, at - 16), at))
 
 
-def _expression_end(text: str, start: int) -> int:
+def _expression_end(text: str, start: int, pairs: dict[int, int] | None = None) -> int:
     """Index where the expression that starts at ``start`` ends: its statement's end, or a closing bracket."""
     depth = 0
     quote = ""
@@ -781,6 +796,9 @@ def _expression_end(text: str, start: int) -> int:
         elif ch in "\"'`":
             quote = ch
         elif ch in "([{":
+            if pairs is not None and i in pairs:
+                i = pairs[i] + 1
+                continue
             depth += 1
         elif ch in ")]}":
             if depth == 0:
@@ -795,12 +813,12 @@ def _expression_end(text: str, start: int) -> int:
             if j < start or text[j] not in "=+.?:(":
                 break  # the line does not continue the expression
         i += 1
-    return i
+    return min(i, n)
 
 
-def _expression(text: str, start: int) -> str:
+def _expression(text: str, start: int, pairs: dict[int, int] | None = None) -> str:
     """The expression that starts at ``start``, up to the end of its statement."""
-    return text[start:_expression_end(text, start)].strip()
+    return text[start:min(_expression_end(text, start, pairs), start + _MAX_ARGUMENT_CHARS)].strip()
 
 
 def _address_argument(arguments: list[str], callee: str) -> str:
@@ -829,7 +847,9 @@ def ssrf_line(source: str) -> tuple[int, str] | None:
         return None
     file = _File(source, text, code)
     for start, after_paren, is_library, call in candidates:
-        arguments, close = _split_arguments(text, after_paren)
+        if _LIBRARY_CALL_RE.match(code, after_paren):
+            continue  # `fetch(fetch(...))`: the address is another call's answer, not an input
+        arguments, close = _split_arguments(text, after_paren, file.pairs)
         if _is_definition(text, close) and not _in_expression(code, start):
             continue  # `async fetch(request) {` declares a handler
         if any(_is_typed_parameter(argument) for argument in arguments):

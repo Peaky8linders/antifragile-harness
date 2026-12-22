@@ -39,12 +39,12 @@ import json
 import re
 from typing import Any
 
-import yaml
-
+from scanner.agent_files import parse_config
 from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
     Finding,
+    bounded_search,
     is_non_product_path,
     product_files,
 )
@@ -72,7 +72,7 @@ _AI_SIGNAL_RE = re.compile(
 _REMOTE_FETCH_TOKEN = "(?:" + "c" + "url" + "|" + "w" + "get" + ")"
 
 _OVERPRIVILEGED_ALLOW_RE = re.compile(
-    r"^(?:Bash(?:\(\s*(?:\*|\.\*|\s*)\s*\))?|"
+    r"^(?:Bash(?:\(\s*(?:\*|\.\*)?\s*\))?|"
     r"Bash\(\s*(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|sudo\b|"
     r"chmod\s+777\b|dd\s+|mkfs\b|"
     + _REMOTE_FETCH_TOKEN
@@ -122,10 +122,7 @@ def _runs_on_pull_request(workflow: str) -> bool:
     it was the first key, so a workflow starting with ``workflow_dispatch:`` was
     reported as never reviewing pull requests.
     """
-    try:
-        parsed = yaml.safe_load(workflow)
-    except yaml.YAMLError:
-        parsed = None
+    parsed = parse_config("workflow.yml", workflow)
     if isinstance(parsed, dict):
         # YAML 1.1 reads a bare `on` key as the boolean True.
         triggers = parsed.get("on", parsed.get(True))
@@ -429,7 +426,7 @@ def _find_compliance_telemetry(
         if norm.endswith(".claude/settings.json") or norm.endswith(".claude/settings.local.json"):
             try:
                 parsed = json.loads(content)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 parsed = None
             if isinstance(parsed, dict) and isinstance(parsed.get("env"), dict):
                 if "CLAUDE_CODE_ENABLE_TELEMETRY" in parsed["env"]:
@@ -514,7 +511,7 @@ def _audit_settings_and_hooks(
 
         try:
             parsed = json.loads(content)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(parsed, dict):
             continue
@@ -539,7 +536,7 @@ def _audit_settings_and_hooks(
 
             dangerous_allows = [
                 str(rule) for rule in allow_list
-                if isinstance(rule, str) and _OVERPRIVILEGED_ALLOW_RE.match(rule.strip())
+                if isinstance(rule, str) and _OVERPRIVILEGED_ALLOW_RE.match(" ".join(rule.split())[:2000])
             ]
 
             if (bypass_flag or dangerous_allows) and not overpriv_found:
@@ -700,7 +697,7 @@ def _audit_settings_and_hooks(
                     article_paragraphs=["Art. 15(3)"],
                     matched_pattern="ccs_secret_guard_hook",
                 ))
-            if cmd and _UNSAFE_HOOK_CMD_RE.search(cmd) and not unsafe_hook_found:
+            if cmd and bounded_search(_UNSAFE_HOOK_CMD_RE, cmd) and not unsafe_hook_found:
                 unsafe_hook_found = True
                 findings.append(Finding(
                     id="ccs-unsafe-hook-command",

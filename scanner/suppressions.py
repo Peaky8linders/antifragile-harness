@@ -32,6 +32,7 @@ from collections.abc import Iterable
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+from scanner.agent_files import read_toml
 from scanner.analyzers import AnalyzerResult
 from scanner.models import SuppressedFinding, SuppressionRule
 from scanner.settings import project_config_path
@@ -50,7 +51,7 @@ def load_rules(root: str | Path) -> tuple[list[SuppressionRule], list[str]]:
     """
     path = project_config_path(root)
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = read_toml(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return [], []
     except (OSError, UnicodeDecodeError) as exc:

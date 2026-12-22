@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — "the Act does not apply" to products that use AI
+
+The scan decided whether a product uses AI by a short list of names: OpenAI, Anthropic, LangChain
+and a few more. Of 19 common ways to build an AI chat, 14 were called no AI system at all, and 18
+raised no Art. 50(1) finding. All 19 are now in scope. It recognises:
+
+- **Any common provider:** Gemini, Vercel's AI SDK, Bedrock, LiteLLM, Ollama, Mistral, Groq, the
+  OpenAI Agents SDK, Google ADK, CopilotKit, Workers AI and others, also through `npm:` and `esm.sh`
+  imports, and as a runtime dependency of a Vue or Svelte app.
+- **Plain HTTP requests to a model:** the address can stand in the call, a constant, another file or
+  the client's base address. A path that ends in `/chat/completions` counts on any host, so gateways
+  and local servers do too.
+
+An allow-list, a price table or a mock that only names such an address does not count.
+
+**A chat is reported only when somebody converses.** An evaluation script or a grader that sends one
+prompt the code wrote is in scope, but gets no "missing AI notice". A chat route counts when the code
+behind it reaches a model, so a team messenger's `/api/chat` does not. The finding names the line.
+
+### Fixed — one file can no longer stall the scan or switch checks off
+
+- **Stalls.** 223 patterns took time that grew with the square or cube of a line; a line of 6,000
+  characters could take 5 seconds. Lines up to 600 characters give the same result as before. Longer
+  ones are read in overlapping windows, so words more than 300 characters apart on one line are no
+  longer read as one match.
+- **Crashes.** A Python file that overflows the parser stopped eight checks for the whole project, a
+  date that does not exist in any YAML file stopped the infrastructure check, and a crafted settings
+  file stopped the scan. Bad files are now skipped one by one.
+- **Python files with a byte order mark**, as some Windows editors write them, are read.
+
+### Fixed — the MCP server no longer checks its own folder
+
+Agents other than Claude Code can start the server inside the plugin's folder, where the default path
+"." is this plugin and not your project. The tools now ask for the project's absolute path instead.
+
 ### Added — a release can be uploaded to PyPI, with no stored token
 
 A new workflow builds the wheel and the source archive when a release is published,

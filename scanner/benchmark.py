@@ -649,6 +649,74 @@ _BENCHMARK_CORPUS: tuple[BenchmarkSample, ...] = (
             rationale="A direct SDK call that answers a person's messages.",
         ),
     ),
+    # 22 December 2026: chats the check missed because it went by three provider names,
+    # and model calls in real projects that nobody converses with.
+    BenchmarkSample(
+        sample_id="art50_gemini_chat_session_gaps",
+        files={
+            "app/bot.py": (
+                'from google import genai\n\n'
+                "chat = genai.Client().chats.create(model='gemini-3-pro')\n\n\n"
+                'def reply(text):\n    return chat.send_message(text).text\n'
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=True,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="A chat session with Gemini.",
+        ),
+    ),
+    BenchmarkSample(
+        sample_id="art50_vercel_ai_sdk_chat_gaps",
+        files={
+            "app/page.tsx": (
+                "import { useChat } from '@ai-sdk/react';\n"
+                'export default function Page() {\n  const { messages } = useChat();\n'
+                '  return <ul>{messages.map(m => <li key={m.id}>{m.role}</li>)}</ul>;\n}\n'
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=True,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="A React page on Vercel's AI SDK shows only the hook.",
+        ),
+    ),
+    BenchmarkSample(
+        sample_id="art50_one_prompt_over_http_clean",
+        files={
+            "evals/judge.mjs": (
+                "const res = await fetch('https://api.anthropic.com/v1/messages', {\n  method: 'POST',\n"
+                "  body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: artifact }] }),\n});\n"
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=False,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="An evaluation script sends one prompt the code wrote.",
+        ),
+    ),
+    BenchmarkSample(
+        sample_id="art50_model_address_in_an_allow_list_clean",
+        files={
+            "src/csp.ts": (
+                "export const CONNECT = ['https://api.openai.com/v1/chat/completions', 'https://example.com'];\n"
+                "fetch('/health');\n"
+            ),
+        },
+        ground_truth=BenchmarkGroundTruth(
+            analyzer_id="article_50_transparency",
+            expect_finding=False,
+            expected_impact="gap",
+            expected_finding_id="art50-no-ai-disclosure",
+            rationale="A security policy names a model's address and sends it nothing.",
+        ),
+    ),
     # ── data_pipeline ────────────────────────────────────────────────────
     BenchmarkSample(
         sample_id="dp_training_without_versioning_gaps",

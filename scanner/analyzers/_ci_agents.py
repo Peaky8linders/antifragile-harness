@@ -30,6 +30,7 @@ from scanner.analyzers._agent_common import (
     AGENT_WITHOUT_APPROVALS_RE,
     as_dict,
     as_list,
+    check_stopped,
     finding,
     label,
     line_of,
@@ -110,8 +111,14 @@ def _guards(condition: str) -> bool:
 
 
 def _dump(value: Any) -> str:
+    def keyed(node: Any) -> Any:
+        """YAML allows a date or a number as a key; JSON does not."""
+        if isinstance(node, dict):
+            return {key if isinstance(key, str) else str(key): keyed(child) for key, child in node.items()}
+        return [keyed(child) for child in node] if isinstance(node, list) else node
+
     try:
-        return json.dumps(value, default=str)[:200_000]
+        return json.dumps(keyed(value), default=str)[:200_000]
     except (ValueError, RecursionError):
         return ""
 
@@ -120,16 +127,19 @@ def _jobs(workflow: Any) -> Iterator[Job]:
     workflow = as_dict(workflow)
     jobs = {str(name): as_dict(body) for name, body in as_dict(workflow.get("jobs")).items()}
     triggers = _triggers(workflow)
+    dumped: dict[str, str] = {}  # one job can be needed by thousands
     for name, body in jobs.items():
         needs = body.get("needs")
         before = list(dict.fromkeys([needs] if isinstance(needs, str) else [str(n) for n in as_list(needs)]))[:20]
-        earlier = " ".join(_dump(jobs.get(n)) for n in before)
+        for needed in before:
+            if needed not in dumped:
+                dumped[needed] = "checked" if _AUTHOR_CHECK_RE.search(_dump(jobs.get(needed))) else ""
         steps = [step for step in as_list(body.get("steps")) if isinstance(step, dict)]
         yield Job(
             name, body, steps,
             _dump({"workflow_env": workflow.get("env"), "job": body}),
             triggers,
-            _guards(str(body.get("if", ""))) or bool(_AUTHOR_CHECK_RE.search(earlier)),
+            _guards(str(body.get("if", ""))) or any(dumped[needed] for needed in before),
         )
 
 
@@ -512,15 +522,17 @@ def check_workflows(files: CodingAgentFiles) -> list[Finding]:
     for path, text in sorted(files.texts.items()):
         if not _WORKFLOW_RE.search(path) or is_non_product_path(path):
             continue
-        workflow = as_dict(parse_config(path, text))
-        jobs = list(_jobs(workflow))
-        if not jobs:
-            continue
-        workflows[path] = (text, jobs)
-        out.extend(_open_agents(path, text, workflow, jobs))
-        out.extend(_outside_code(path, text, jobs))
-        out.extend(_script_injection(path, text, jobs))
-        out.extend(_known_bad(path, text, jobs))
-        out.extend(_single_settings(path, text, workflow, jobs))
+        try:
+            workflow = as_dict(parse_config(path, text))
+            jobs = list(_jobs(workflow))
+            if not jobs:
+                continue
+            out += [
+                *_open_agents(path, text, workflow, jobs), *_outside_code(path, text, jobs), *_script_injection(path, text, jobs),
+                *_known_bad(path, text, jobs), *_single_settings(path, text, workflow, jobs),
+            ]
+            workflows[path] = (text, jobs)
+        except Exception:  # noqa: BLE001 - one odd workflow must not hide the others
+            out.append(check_stopped([f"workflow `{path}`"], path))
     out.extend(_unpinned(workflows, files))
     return out

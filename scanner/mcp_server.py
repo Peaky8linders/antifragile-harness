@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 from collections import OrderedDict
@@ -108,6 +109,18 @@ def _clean_str(value: object, max_len: int = _MAX_STR) -> str:
     return str(value or "").strip()[:max_len]
 
 
+# Where an agent says it installed the plugin it starts this server for.
+_PLUGIN_FOLDER_VARIABLES = ("PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "CURSOR_PLUGIN_ROOT")
+
+
+def _runs_in_the_plugin_folder() -> bool:
+    """True for agents that start a plugin's server inside the plugin, not in the project."""
+    here = Path.cwd().resolve()
+    named = [Path(value) for name in _PLUGIN_FOLDER_VARIABLES if (value := os.environ.get(name, "").strip())]
+    # Other tools use a name as general as PLUGIN_ROOT, so the folder has to hold this engine.
+    return (here / "scanner" / "mcp_server.py").is_file() and any(path.is_absolute() and path.resolve() == here for path in named)
+
+
 def _validate_scan_path(path: str) -> Path:
     """Resolve *path* and require an existing directory (symlinks resolved).
 
@@ -118,6 +131,11 @@ def _validate_scan_path(path: str) -> Path:
         raise ValueError("path is required")
     candidate = Path(cleaned).expanduser()
     resolved = candidate.resolve() if candidate.is_absolute() else (Path.cwd() / candidate).resolve()
+    if not candidate.is_absolute() and _runs_in_the_plugin_folder():
+        raise ValueError(
+            "this server runs in its own plugin folder, so a relative path does not lead to your project; "
+            "pass the absolute path of the project"
+        )
     if not resolved.is_dir():
         raise ValueError(f"not a directory: {cleaned[:120]}")
     if resolved.parent == resolved:

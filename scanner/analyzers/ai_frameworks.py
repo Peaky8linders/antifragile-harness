@@ -131,7 +131,7 @@ def analyze_ai_frameworks(ctx: AnalyzerContext) -> AnalyzerResult:
         unpinned = []
         for fw in detected_frameworks:
             # Check if framework dep is pinned (has ==, >=, ~=)
-            if re.search(rf"{fw}[^=\n]*$", content, re.MULTILINE | re.IGNORECASE):
+            if re.search(rf"{fw}[^=\n]{{0,200}}$", content, re.MULTILINE | re.IGNORECASE):
                 if not re.search(rf"{fw}\s*[=~><]", content, re.IGNORECASE):
                     unpinned.append(fw)
         if unpinned:

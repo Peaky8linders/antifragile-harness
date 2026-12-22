@@ -122,7 +122,7 @@ def analyze_terraform(ctx: AnalyzerContext) -> AnalyzerResult:
                 dims=["risk_mgmt"], articles=["Art. 49(1)"],
             ))
         for m in re.finditer(
-            r'provider\s+"aws"\s*{[^}]*?region\s*=\s*"([a-z0-9-]+)"',
+            r'provider\s+"aws"\s*{[^}]{0,4000}?region\s*=\s*"([a-z0-9-]+)"',
             content, re.DOTALL,
         ):
             provider_region_lines.append((path, m.group(1)))

@@ -42,9 +42,12 @@ from scanner.analyzers._base import (
     Finding,
     _code_text,
     _suffix,
+    bounded_search,
     fold_text,
     is_test_path,
     may_contain_match,
+    on_a_long_line,
+    one_pass,
     required_literals,
 )
 from scanner.data.agentic_taxonomy import CompoundRiskType, ThreatCategory
@@ -121,8 +124,13 @@ _OVERSIGHT_GATE_PATTERNS = [
 _MAX_TRIFECTA_FINDINGS = 25
 
 
-def _has_match(content: str, patterns: list[str], folded: str | None = None) -> tuple[bool, str]:
+def _has_match(
+    content: str, patterns: list[str], folded: str | None = None, *, far: bool = False
+) -> tuple[bool, str]:
     """Return (matched?, first_matching_line).
+
+    ``far`` also accepts words far apart on one long line: for a safeguard,
+    whose absence is what gets reported.
 
     ``folded`` is ``fold_text(content)``. With it, a pattern whose required
     literal text is nowhere in the file is skipped without running the regex:
@@ -131,20 +139,22 @@ def _has_match(content: str, patterns: list[str], folded: str | None = None) -> 
     """
     for pattern in patterns:
         try:
-            compiled = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+            compiled = re.compile(one_pass(pattern), re.IGNORECASE | re.MULTILINE)
         except re.error:
             continue
         if folded is not None and not may_contain_match(
             required_literals(pattern, re.IGNORECASE | re.MULTILINE), folded
         ):
             continue
-        match = compiled.search(content)
+        match = bounded_search(compiled, content)
         if match:
             # extract the line for evidence_snippet
             start = content.rfind("\n", 0, match.start()) + 1
             end = content.find("\n", match.end())
             line = content[start : end if end != -1 else len(content)].strip()
             return True, line[:200]
+        if far and (held := on_a_long_line(pattern, re.IGNORECASE, content)):
+            return True, held.strip()[:200]
     return False, ""
 
 
@@ -198,7 +208,7 @@ def analyze_lethal_trifecta(ctx: AnalyzerContext) -> AnalyzerResult:
             continue
 
         # Oversight gate present? If yes, classify as positive (mitigated).
-        gate_match, gate_line = _has_match(content, _OVERSIGHT_GATE_PATTERNS, folded)
+        gate_match, gate_line = _has_match(content, _OVERSIGHT_GATE_PATTERNS, folded, far=True)
         evidence_files.add(path)
 
         if gate_match:

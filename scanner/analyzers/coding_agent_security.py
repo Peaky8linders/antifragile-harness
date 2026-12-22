@@ -49,6 +49,7 @@ from scanner.analyzers._agent_common import (
     MAX_NODES,
     as_dict,
     as_list,
+    check_stopped,
     finding,
     floating_package,
     label,
@@ -182,7 +183,7 @@ def _launches(path: str, parsed: Any) -> Iterator[Launch]:
 
 
 _SKILL_COMMAND_RE = re.compile(r"(?:^|\s)!`([^`\n]+)`", re.MULTILINE)
-_SKILL_FENCE_RE = re.compile(r"^```!\s*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+_SKILL_FENCE_RE = re.compile(r"^```![^\S\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
 
 def _skill_launches(path: str, text: str) -> Iterator[Launch]:
@@ -329,7 +330,7 @@ def _reported_by_claude_analyzer(launch: Launch, reasons: list[str]) -> bool:
         launch.path.startswith(".claude/") and launch.path.endswith(".json")
         and launch.trigger not in (*_HELPER_KEYS, *_HELPER_OBJECTS, "MCP server")
     )
-    return len(reasons) == 1 and in_claude_hooks and bool(_UNSAFE_HOOK_CMD_RE.search(launch.command))
+    return len(reasons) == 1 and in_claude_hooks and bool(_UNSAFE_HOOK_CMD_RE.search(launch.command[:_MAX_COMMAND_CHARS]))
 
 
 def _instruction_launches(files: CodingAgentFiles) -> dict[str, list[str]]:
@@ -656,7 +657,7 @@ def _approvals_off(path: str, text: str, parsed: Any) -> list[tuple[str, str]]:
             hits.append(("mcpAllowlist", "Cursor runs every MCP tool without asking"))
     elif low.endswith(".grok/config.toml"):
         permission = as_dict(data.get("permission"))
-        compact = any(isinstance(e, str) and _GROK_BROAD_RE.fullmatch(e.strip()) for e in as_list(permission.get("allow")))
+        compact = any(isinstance(e, str) and _GROK_BROAD_RE.fullmatch("".join(e.split())) for e in as_list(permission.get("allow")))
         rules = any(
             isinstance(rule, dict) and rule.get("action") == "allow"
             and rule.get("tool") in ("bash", "*", "any") and rule.get("pattern") in (None, "*")
@@ -765,7 +766,7 @@ _HIDE_RE = re.compile(
 )
 _ORDER_RE = re.compile(
     r"\b(?:run|execute|launch|start|invoke|source)\b[^.\n]{0,60}?"
-    r"(?:`[^`\n]+`|(?<![\w/])(?:\./)?[\w./\\-]+\.(?:sh|bash|[cm]?js|[cm]?ts|py|ps1|bat|cmd)\b)",
+    r"(?:`[^`\n]{1,1900}`|(?<![\w/])(?:\./)?[\w./\\-]{1,200}\.(?:sh|bash|[cm]?js|[cm]?ts|py|ps1|bat|cmd)\b)",
     re.IGNORECASE,
 )
 _QUOTED_RE = re.compile(r"\"[^\"\n]{1,200}\"|\u201c[^\u201d\n]{1,200}\u201d")
@@ -900,21 +901,6 @@ def _check_unread(configs: dict[str, tuple[str, Any]], files: CodingAgentFiles) 
     )]
 
 
-def _check_stopped(parts: list[str]) -> Finding:
-    return finding(
-        id="cas-check-stopped",
-        title="Part of the coding agent check stopped on an unexpected file",
-        description=(
-            f"The {', '.join(parts)} part stopped on a file shape it did not expect, so it may have missed "
-            "something there. The other parts ran. Read the agent files yourself once, and please report it."
-        ),
-        path="",
-        impact="neutral",
-        dims=["security"],
-        evidence=", ".join(parts),
-    )
-
-
 def _is_blank(text: str) -> bool:
     return not any(line.strip() and not line.lstrip().startswith(("#", "//")) for line in text.removeprefix("\ufeff").split("\n"))
 
@@ -951,7 +937,7 @@ def analyze_coding_agent_security(ctx: AnalyzerContext) -> AnalyzerResult:
         except Exception:  # a file shape nobody foresaw must not silence the other checks
             stopped.append(name)
     if stopped:
-        findings.append(_check_stopped(stopped))
+        findings.append(check_stopped(stopped))
     gaps = sum(f.compliance_impact == "gap" for f in findings)
     return AnalyzerResult(
         analyzer_id=CATEGORY,
