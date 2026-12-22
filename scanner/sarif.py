@@ -23,6 +23,7 @@ from typing import Any
 
 from scanner import __version__
 from scanner.analyzers._base import Finding
+from scanner.data.asi import asi_label
 from scanner.kb import DIMENSIONS
 from scanner.models import DiscoveredComponent, ScanResult
 
@@ -163,13 +164,19 @@ def _component_sarif_level(comp: DiscoveredComponent) -> str:
     return "note"
 
 
+def _lasting_title(comp: DiscoveredComponent) -> str:
+    """The title a finding is known by: its former one when it was renamed."""
+    former = comp.details.get("former_title") if isinstance(comp.details, dict) else None
+    return former if isinstance(former, str) and former else comp.name
+
+
 def _rule_id_for_component(comp: DiscoveredComponent) -> str:
     if isinstance(comp.details, dict):
         explicit_id = comp.details.get("rule_id") or comp.details.get("id")
         if isinstance(explicit_id, str) and explicit_id.strip():
             return explicit_id.strip()
     comp_slug = _slugify(comp.component_type or "general", max_len=32)
-    name_slug = _slugify(comp.name or "gap", max_len=48)
+    name_slug = _slugify(_lasting_title(comp) or "gap", max_len=48)
     return f"eu-ai-act/{comp_slug}/{name_slug}"
 
 
@@ -252,6 +259,9 @@ def scan_to_sarif(
                     "component_type": comp.component_type,
                 },
             }
+            owasp = asi_label(str(comp.details.get("owasp_asi", ""))) if isinstance(comp.details, dict) else ""
+            if owasp:
+                sarif_entry["properties"]["owasp_asi"] = owasp
             if locations:
                 sarif_entry["locations"] = locations
             sarif_results.append(sarif_entry)

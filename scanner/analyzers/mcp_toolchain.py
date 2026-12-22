@@ -188,13 +188,13 @@ _PLACEHOLDER_VAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Positive — tool allow-list, signed registry, pinned versions, or OAuth metadata.
+# Positive — tool allow-list, signed registry, integrity hash, or OAuth metadata. A
+# version alone is not here: it fixes which program runs, not what that program may do.
 _POSITIVE_PATTERNS = [
     r"allow(ed)?[_-]?(host|list|domain|tool)",
     r"tool[_-]?allow(list)?|signed[_-]?tool|tool[_-]?registry",
     r"sigstore|cosign|@sha256:|\"integrity\"\s*:",
     r"ProtectedResourceMetadata|\.well-known/oauth|\boauth\b",
-    r"@\d+\.\d+\.\d+",
 ]
 
 _MAX_MCP_FINDINGS = 25
@@ -779,10 +779,10 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
                 positives.append(Finding(
                     id="mcp-tool-control",
                     category="mcp_toolchain",
-                    title="MCP tool-chain control present (allow-list / signing / pin / OAuth)",
+                    title="MCP tool-chain control present (allow-list / signing / integrity hash / OAuth)",
                     description=(
                         "[OWASP MCP04 / MCP07 Control] "
-                        "A tool allow-list, signed tool registry, pinned server version, "
+                        "A tool allow-list, signed tool registry, integrity hash, "
                         "or OAuth protected-resource metadata is present — the tool chain "
                         "is governed rather than dynamically rug-pullable. Mitigates the "
                         "MCPTox / rug-pull surface (Art. 15(4) + prEN 18282)."
@@ -796,6 +796,24 @@ def analyze_mcp_toolchain(ctx: AnalyzerContext) -> AnalyzerResult:
                     matched_pattern="mcp_tool_control",
                     compound_risk_type=CompoundRiskType.cascading.value,
                     threat_categories=[ThreatCategory.tool_misuse_privilege_escalation.value],
+                ))
+
+            elif is_cfg and (pin := _first_match(content, [r"@\d+\.\d+\.\d+"]))[0]:
+                positives.append(Finding(
+                    id="mcp-server-pinned",
+                    category="mcp_toolchain",
+                    title="MCP server version is fixed",
+                    description=(
+                        "[OWASP MCP04 Control] The MCP configuration names an exact server version, so a new "
+                        "release cannot replace the program unnoticed. It does not limit what the server may do."
+                    ),
+                    file_path=path, confidence=0.65,
+                    compliance_impact="positive",
+                    compliance_dimensions=["supply_chain"],
+                    evidence_snippet=pin[1],
+                    kb_question_ids=["sp-1"], suggested_answer="partial",
+                    article_paragraphs=["15(4)"],
+                    matched_pattern="mcp_server_pinned",
                 ))
 
     findings = (findings + positives)[:_MAX_MCP_FINDINGS]

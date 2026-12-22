@@ -76,6 +76,8 @@ Here is the brief for a small demo support chatbot (an OpenAI-backed FastAPI end
 
 Every finding is **grounded twice**: in the regulation text (article + paragraph citations, EUR-Lex verbatim) and in **real-world incidents** — a vendored, reviewed-tier subset of the open [GenAI & Agentic AI Security Incidents dataset](https://huggingface.co/datasets/emmanuelgjr/genai-incidents) (CC-BY-4.0, mapped to OWASP LLM Top 10 2025, OWASP Agentic Top 10, NIST AI RMF, MITRE ATLAS). A gap stops being "you have no prompt-injection defence" and becomes "…and here are the documented incidents where exactly that gap was exploited, with the published mitigations."
 
+Gaps about an AI agent also name their entry in OWASP's [Top 10 for Agentic Applications 2026](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/), for example `ASI04 Agentic Supply Chain Vulnerabilities`, in the JSON and SARIF output (`owasp_asi`). The label says what kind of risk a gap is, not how bad it is.
+
 ---
 
 ## Works With Claude Code Security & Claude Compliance API

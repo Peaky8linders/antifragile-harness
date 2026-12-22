@@ -59,6 +59,11 @@ class Finding(BaseModel):
     compound_risk_type: str = Field(default="", max_length=64)
     applicable_roles: list[str] = Field(default_factory=list, max_length=16)
     threat_categories: list[str] = Field(default_factory=list, max_length=16)
+    # Every title this finding can carry, the oldest first. A team's exceptions, saved
+    # baselines and code scanning alerts go by title and must survive a new wording.
+    titles: tuple[str, ...] = ()
+    # Entry in OWASP's Top 10 for Agentic Applications ("ASI04"), see scanner.data.asi.
+    owasp_asi: str = Field(default="", max_length=5)
     # ── Real-world incident grounding (v0.4) ────────────────────────────
     # IDs from the vendored GenAI-incidents corpus (e.g. "INC-00671") that
     # exploited this gap class. Populated post-analysis by

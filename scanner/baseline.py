@@ -32,7 +32,8 @@ def _gap_id(comp: DiscoveredComponent) -> str:
         if isinstance(explicit, str) and explicit.strip():
             return explicit.strip()
     comp_type = _SLUG_RE.sub("-", comp.component_type.lower()).strip("-") or "gap"
-    title_slug = _SLUG_RE.sub("-", comp.name.lower()).strip("-")[:48].rstrip("-") or "finding"
+    title = (comp.details.get("former_title") if isinstance(comp.details, dict) else None) or comp.name
+    title_slug = _SLUG_RE.sub("-", str(title).lower()).strip("-")[:48].rstrip("-") or "finding"
     file_slug = _SLUG_RE.sub("-", comp.file_path.replace("\\", "/").lower()).strip("-")[:40].rstrip("-")
     if file_slug:
         return f"{comp_type}:{title_slug}:{file_slug}"

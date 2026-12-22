@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added — which OWASP agentic risk a finding is about
+
+Gaps about an AI agent, its tools or its settings now name their entry in OWASP's Top 10 for
+Agentic Applications 2026, for example `ASI04 Agentic Supply Chain Vulnerabilities`. It is the
+label OWASP AIVSS 1.0 asks for on every finding.
+
+- **Where:** `owasp_asi` in the details of the JSON output and in the properties of each SARIF result.
+- **How they were assigned:** from the document itself. Where two entries fit, its tables decide. A
+  cloned project whose agent settings run commands is ASI04, for example.
+- **What it does not say:** how bad a finding is. No score, severity or order changes.
+- **Only for agents:** a gap that any AI feature can have, such as "no human oversight", is labelled
+  only when the code shows an agent: the model picks a tool, or an agent SDK runs one. A LangChain
+  search over documents or a text summary has none, and neither do ordinary build pipeline findings.
+
+### Fixed — results that misled
+
+- **One agent is not a "multi-agent system".** Without agents that work together (a crew, a hand-over,
+  a group chat), the gaps now read "No step limit found for the agent or chain" and "No check found
+  between agent or chain steps", with advice for that case. A project that only offers tools through an
+  MCP server has no agent loop and gets neither.
+- **`agentops` or Semantic Kernel next to one agent** no longer reads as an unmonitored swarm.
+- **A limit written as `max_turns`, `request_limit` or `stepCountIs`** is recognised.
+- **A pinned version is not control over an MCP server's tools.** It fixes which program runs, not what
+  that program may do. It still counts for the supply chain, and no longer for tool governance, so that
+  score can drop when a project has nothing else.
+
+Your exceptions, saved baselines and code scanning alerts keep working for the renamed gaps, also when
+one agent later becomes several.
+
 ## [0.21.2] - 2026-12-22
 
 ### Fixed — "the Act does not apply" to products that use AI

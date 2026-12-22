@@ -147,7 +147,7 @@ def test_unpinned_mcp_server_flagged_and_pinned_passes():
     })
     res_pinned = analyze_mcp_toolchain(pinned)
     assert "mcp-unpinned-server" not in _ids(res_pinned)
-    assert "mcp-tool-control" in _ids(res_pinned)
+    assert "mcp-tool-control" not in _ids(res_pinned), "a version limits nothing the server may do"
 
 
 def test_hardcoded_env_secret_detected_and_env_var_ref_allowed():
@@ -191,7 +191,6 @@ def test_hardcoded_env_secret_detected_and_env_var_ref_allowed():
     })
     res_safe = analyze_mcp_toolchain(safe)
     assert "mcp-hardcoded-env-secret" not in _ids(res_safe)
-    assert "mcp-tool-control" in _ids(res_safe)
 
 
 def test_self_sentinel_and_fixture_exclusion():

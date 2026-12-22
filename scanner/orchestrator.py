@@ -280,6 +280,10 @@ def _component_details(finding: Finding) -> dict:
         details["evidence"] = finding.evidence_snippet
     if finding.severity:
         details["severity"] = finding.severity
+    if finding.titles and finding.titles[0] != finding.title:
+        details["former_title"] = finding.titles[0]
+    if finding.owasp_asi:
+        details["owasp_asi"] = finding.owasp_asi
     if finding.article_paragraphs:
         details["article_paragraphs"] = list(finding.article_paragraphs)
     return details
