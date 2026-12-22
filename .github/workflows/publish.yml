@@ -1,0 +1,92 @@
+name: Publish to PyPI
+
+# Uploads the engine to PyPI when a release is published. PyPI accepts this
+# workflow's short-lived identity (trusted publishing), so no upload token is
+# stored in the repository or anywhere else.
+#
+# One-time set-up on pypi.org, under Publishing: add a publisher with owner
+# Peaky8linders, repository antifragile-harness, workflow publish.yml and
+# environment pypi. Until that exists the publish job fails and uploads nothing.
+#
+# Started by hand it only builds and checks the files, unless "publish" is
+# ticked and the run is on a release tag.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload to PyPI. Run this on a release tag.
+        type: boolean
+        default: false
+
+# Least privilege: jobs read the repository. Only the publish job asks for an
+# identity token, and it has no access to the repository's contents.
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build and check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      # A version can never be uploaded twice, so a release tagged v1.2.3 must
+      # build 1.2.3. Skipped for a build-only run started by hand.
+      - name: Check the tag names the package version
+        if: github.event_name == 'release' || inputs.publish
+        run: uv run --no-project --python 3.14 scripts/check_release_tag.py
+
+      - name: Build the wheel and the source archive
+        run: uv build --out-dir dist
+
+      - name: Check the package metadata
+        run: uvx twine check --strict dist/*.whl dist/*.tar.gz
+
+      # The files that would be uploaded must work on their own, without this
+      # checkout: install the wheel alone and scan the sample project with it.
+      - name: Run the scanner from the built wheel
+        run: |
+          wheel=$(ls dist/*.whl)
+          uvx --isolated --python 3.14 --from "$wheel" antifragile-scan --version
+          uvx --isolated --python 3.14 --from "$wheel" antifragile-scan tests/fixtures/sample_project --founder
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: upload to PyPI
+    needs: [build]
+    if: github.event_name == 'release' || inputs.publish
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/antifragile-harness/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Upload
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

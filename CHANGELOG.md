@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added — a release can be uploaded to PyPI, with no stored token
+
+A new workflow builds the wheel and the source archive when a release is published,
+checks them, and uploads them to PyPI. PyPI accepts the workflow's short-lived identity,
+so no upload token is kept in the repository.
+
+- **It refuses a tag that differs from the package version.** A version can never be
+  uploaded twice, so a release tagged `v1.2.3` must build `1.2.3`, from a tag and not a
+  branch.
+- **The files are tried before they are sent.** The wheel is installed alone and scans
+  the sample project.
+- **Started by hand it only builds and checks**, unless the upload is ticked on a
+  release tag.
+- **Nothing is on PyPI yet.** The first upload needs a one-time publisher entry on
+  pypi.org, which the workflow file describes. Until a release has been uploaded, run
+  the engine from this repository as before; the README still says so.
+
 ## [0.21.1] - 2026-12-22
 
 ### Changed — what a licence costs and how to ask for one
