@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 
+from scanner.analyzers._agent_code import counted_rounds, python_agents_meet, ts_agents_meet
 from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
@@ -77,13 +78,13 @@ _STARTS_THE_TOOL_PATTERN = (
 )
 # Agents that work together: a crew, a hand-over, a group chat, one agent as another's tool.
 _TOGETHER_PATTERNS = [
-    r"^\s*(from|import)\s+(crewai(?!_tools)\w*|autogen\w*|swarm|magentic\w*|ag2|metagpt|opendevin|a2a|"
-    r"langgraph_supervisor|langgraph_swarm)\b",
+    r"^\s*(from|import)\s+(autogen\w*|swarm|magentic\w*|ag2|metagpt|opendevin|a2a|langgraph_supervisor|langgraph_swarm)\b",
     r"\b\w*GroupChat\w*\(|\b(launch_swarm|create_(supervisor|swarm))\(",
     r"\b(handoffs|sub_?agents)\s*[=:]\s*(?!\[\s*\]|None\b|null\b|undefined\b|string\b|\w+\s*\[)\S",
-    r"\ballow_delegation\s*=\s*True",
     r"agent\w*\.as_?tool\(|\.as_?tool\(\s*(\{\s*)?tool_?name",
 ]
+# CrewAI is made for several, unless the code shows a crew of one.
+_CREW_PATTERN = r"""^\s*(from|import)\s+crewai(?!_tools)\w*\b|(from|require\()\s*['"]crewai['"]"""
 # An MCP server offers tools to somebody else's agent. It has no loop of its own.
 _MCP_LINE_RE = re.compile(r"from\s+mcp\b|@mcp\.(server\.)?tool\b", re.IGNORECASE)
 
@@ -103,6 +104,17 @@ def _running_agent(ctx: AnalyzerContext) -> list[tuple[str, str]]:
         return []
     names_a_tool &= {use.path for use in model_access(ctx).uses}
     return [hit for hit in search_code_files(ctx, _STARTS_THE_TOOL_PATTERN) if hit[0] in names_a_tool]
+
+
+def _work_together(ctx: AnalyzerContext) -> bool:
+    """Whether one agent's work reaches another."""
+    if any(search_code_files(ctx, pattern) for pattern in _TOGETHER_PATTERNS):
+        return True
+    try:
+        meet, crews_of_one = python_agents_meet(ctx)
+    except RecursionError:  # a tree built to be deep
+        meet, crews_of_one = False, False
+    return meet or ts_agents_meet(ctx) or (not crews_of_one and bool(search_code_files(ctx, _CREW_PATTERN)))
 
 
 _VALIDATION_GATE_PATTERNS = [
@@ -147,7 +159,7 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
         agent_framework_files = []
     has_agent_chains = len(agent_framework_files) > 0
     agents = "one" if running else ""
-    if (running or has_agent_chains) and any(search_code_files(ctx, pattern) for pattern in _TOGETHER_PATTERNS):
+    if (running or has_agent_chains) and _work_together(ctx):
         agents = "several"
     several = agents == "several"
 
@@ -304,6 +316,8 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
     # 5. Check for cascade depth limits
     if has_agent_chains:
         depth_limit = search_files(ctx, r"max.?(depth|steps|iterations|hops|recursion|turns)|recursion.?limit|request_limit|stepCountIs")
+        if not depth_limit and (counted := counted_rounds(ctx)):
+            depth_limit = [counted]
         if depth_limit:
             findings.append(Finding(
                 id="ac-depth-limit", category="agent_cascade",
