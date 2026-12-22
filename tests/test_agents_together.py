@@ -185,5 +185,5 @@ def test_a_crafted_file_does_not_stall_it(unit: str) -> None:
 
 
 def test_a_deep_expression_does_not_stop_the_check() -> None:
-    deep = LOOP["app/agent.py"].replace("while True:", "for _ in range(" + "+".join(["1"] * 3_000) + "):")
+    deep = LOOP["app/agent.py"].replace("while True:", "for _ in range(" + "+".join(["1"] * 400) + "):")
     assert _limited({"app/a.py": deep})

@@ -224,8 +224,8 @@ def counted_rounds(ctx: AnalyzerContext) -> tuple[str, str] | None:
                     grows = grows or last in ("append", "extend")
                 grows = grows or isinstance(inner, ast.AugAssign)
             if asks and grows:
-                end = node.iter.args[-1] if node.iter.args else None
-                shown = end.value if isinstance(end, ast.Constant) else end.id if isinstance(end, ast.Name) else "..."
+                rounds = node.iter.args[-1] if node.iter.args else None
+                shown = str(rounds.value) if isinstance(rounds, ast.Constant) else rounds.id if isinstance(rounds, ast.Name) else "..."
                 return path, f"for ... in range({shown})"[:120]
     for path, code, source in _ts_files(ctx, _COUNTED_WORDS_RE):
         pairs = _bracket_pairs(code)
