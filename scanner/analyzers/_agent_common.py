@@ -106,6 +106,27 @@ def as_list(value: Any) -> list:
     return value if isinstance(value, list) else []
 
 
+def as_text(value: Any) -> str:
+    """Text only. ``str()`` of a YAML number with thousands of digits raises."""
+    return value if isinstance(value, str) else ""
+
+
+def check_stopped(parts: list[str], path: str = "") -> Finding:
+    """A part of the check that met a file shape nobody foresaw. Named, so silence is not read as safety."""
+    return finding(
+        id="cas-check-stopped",
+        title="Part of the coding agent check stopped on an unexpected file",
+        description=(
+            f"The {', '.join(parts)} part stopped on a file shape it did not expect, so it may have missed "
+            "something there. The other parts ran. Read the agent files yourself once, and please report it."
+        ),
+        path=path,
+        impact="neutral",
+        dims=["security"],
+        evidence=", ".join(parts),
+    )
+
+
 # ─── MCP servers fetched at start-up ───────────────────────────────────
 
 _PACKAGE_RUNNERS = frozenset({"npx", "bunx", "pnpx", "uvx"})

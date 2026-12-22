@@ -65,6 +65,7 @@ from scanner.analyzers._js_flow import (
     split_strings,
     strip_comments,
 )
+from scanner.analyzers._model_access import model_access
 from scanner.data.role_obligations import ROLE_DEPLOYER, ROLE_PROVIDER
 
 logger = structlog.get_logger(__name__)
@@ -79,6 +80,7 @@ class Art50Signal(BaseModel):
     present: bool = False
     file_path: str = ""
     snippet: str = ""
+    line: int = 0  # 0 when it was not looked up
 
 
 class Art50GenerationSignal(Art50Signal):
@@ -379,8 +381,8 @@ def _scan_first(
     return False, "", ""
 
 
-def _scan_chat(ctx: AnalyzerContext) -> tuple[bool, str, str]:
-    """SURFACE scan for a chat. A TS/JS match is read in its place before it counts."""
+def _scan_chat(ctx: AnalyzerContext) -> tuple[bool, str, str, int]:
+    """SURFACE scan for a chat: (found?, file, evidence, line). A TS/JS match is read in its place before it counts."""
     compiled = _compile_surface(_CHAT_PATTERNS)
     for path, content in ctx.files.items():
         regions, folded = _surface(ctx, path, content)
@@ -396,8 +398,12 @@ def _scan_chat(ctx: AnalyzerContext) -> tuple[bool, str, str]:
             else:
                 hit = next((text for _lineno, text in regions if rx.search(text)), None)
             if hit:
-                return True, path, hit.strip()[:200]
-    return False, "", ""
+                return True, path, hit.strip()[:200], 0
+    # No name we know: ask whether the code converses with a model all the same.
+    for chat in model_access(ctx).chats:
+        if not _is_simulation(chat.path, ctx.files.get(chat.path, "")):
+            return True, chat.path, chat.evidence, chat.line
+    return False, "", "", 0
 
 
 # A string that is itself code: an example in documentation or in fix advice.
@@ -525,13 +531,16 @@ def _is_product_code(path: str) -> bool:
 
 def _dotted(node: ast.AST) -> str:
     """Flatten a Name/Attribute/Call target to its dotted identifier."""
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return f"{_dotted(node.value)}.{node.attr}"
-    if isinstance(node, ast.Call):
-        return _dotted(node.func)
-    return ""
+    parts: list[str] = []
+    while len(parts) < 200:  # a loop: a planted chain of calls can be thousands long
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        else:
+            break
+    return ".".join([node.id if isinstance(node, ast.Name) else "", *reversed(parts)])
 
 
 _DISABLED_LITERALS = frozenset({
@@ -640,10 +649,11 @@ def _py_tokens(tree: ast.Module) -> tuple[list[tuple[int, str, bool]], list[tupl
 
 
 _NEWLINE_RE = re.compile("\n")
-_TS_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_TS_COMMENT_RE = re.compile(r"//[^\n]*|/\*")
 _TS_CALLSITE_RE = re.compile(
-    r"\b([A-Za-z_$][\w$.]*)\s*\(|from\s+['\"]([^'\"]+)['\"]|require\(\s*['\"]([^'\"]+)['\"]"
-    r"|<([A-Z][\w]*)|\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)"
+    # Names are bounded: every `a` of a line of `a.a.a.` starts a name that runs to its end.
+    r"\b([A-Za-z_$][\w$.]{0,200})\s*\(|from\s+['\"]([^'\"]+)['\"]|require\(\s*['\"]([^'\"]+)['\"]"
+    r"|<([A-Z][\w]{0,200})|\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]{0,200})"
 )
 _TS_COPY_RE = re.compile(r"['\"`]([^'\"`\n]{1,200})['\"`]|>([^<>{}\n]{4,200})<")
 
@@ -661,9 +671,27 @@ def _ts_tokens(content: str) -> tuple[list[tuple[int, str]], list[tuple[int, str
     )
 
 
+def _without_ts_comments(content: str) -> str:
+    """``content`` with comments blanked. An unclosed ``/*`` (a glob such as ``"/api/*"``) is text."""
+    out: list[str] = []
+    done = position = 0
+    last_close = content.rfind("*/")
+    while (opened := _TS_COMMENT_RE.search(content, position)) is not None:
+        start, end = opened.span()
+        if opened.group(0) == "/*":
+            if last_close < end:
+                position = end
+                continue
+            end = content.index("*/", end) + 2
+        out += (content[done:start], " " * (end - start))
+        done = position = end
+    out.append(content[done:])
+    return "".join(out)
+
+
 def _ts_tokens_at(content: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """The same call sites and copy, each with its offset in ``content``."""
-    stripped = _TS_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), content)
+    stripped = _without_ts_comments(content)
     calls: list[tuple[int, str]] = []
     copy: list[tuple[int, str]] = []
     for m in _TS_CALLSITE_RE.finditer(stripped):
@@ -726,7 +754,7 @@ def _scan_control(
 
 def detect_art50_signals(ctx: AnalyzerContext) -> Art50Signals:
     """Detect the Art. 50 surfaces and hard-gated controls over ``ctx.files``."""
-    has_chat, chat_file, chat_line = _scan_chat(ctx)
+    has_chat, chat_file, chat_line, chat_line_number = _scan_chat(ctx)
     has_gen, gen_file, gen_line, gen_modalities = _scan_generation(ctx)
     has_deepfake, df_file, df_line = _scan_first(ctx, _DEEPFAKE_PATTERNS, executable_only=True)
     has_emotion, emo_file, emo_line = _scan_first(ctx, _EMOTION_BIOMETRIC_PATTERNS, executable_only=True)
@@ -738,7 +766,7 @@ def detect_art50_signals(ctx: AnalyzerContext) -> Art50Signals:
     has_emo_notice, emon_file, emon_line = _scan_control(ctx, [], _EMO_NOTICE_COPY)
 
     return Art50Signals(
-        chat=Art50Signal(present=has_chat, file_path=chat_file, snippet=chat_line),
+        chat=Art50Signal(present=has_chat, file_path=chat_file, snippet=chat_line, line=chat_line_number),
         generation=Art50GenerationSignal(
             present=has_gen, file_path=gen_file, snippet=gen_line,
             modalities=gen_modalities,
@@ -836,7 +864,7 @@ def analyze_article_50_transparency(ctx: AnalyzerContext) -> AnalyzerResult:
             file_path=chat_file, confidence=0.6,
             compliance_impact="gap",
             compliance_dimensions=["content_transparency", "transparency"],
-            evidence_snippet=chat_line,
+            evidence_snippet=chat_line, line_number=signals.chat.line or None,
             kb_question_ids=["tr-1", "ct-6"], suggested_answer="no",
             article_paragraphs=["50(1)"],
             matched_pattern="art50_no_ai_disclosure",

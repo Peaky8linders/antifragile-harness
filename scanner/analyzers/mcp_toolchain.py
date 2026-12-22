@@ -32,6 +32,7 @@ from scanner.analyzers._base import (
     AnalyzerResult,
     Finding,
     _cached_ast,
+    bounded_search,
     is_non_product_path,
     product_files,
     search_code_files,
@@ -207,7 +208,7 @@ def _first_match(content: str, patterns: list[str]) -> tuple[bool, str]:
             compiled = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
         except re.error:
             continue
-        match = compiled.search(content)
+        match = bounded_search(compiled, content)
         if match:
             start = content.rfind("\n", 0, match.start()) + 1
             end = content.find("\n", match.end())
@@ -229,9 +230,15 @@ _HTTP_HANDLE_RE = re.compile(r"client|session|http", re.IGNORECASE)
 
 def _added(node: ast.AST) -> list[ast.AST]:
     """The operands of ``a + b + c``, left to right."""
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return [*_added(node.left), *_added(node.right)]
-    return [node]
+    operands: list[ast.AST] = []
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            pending += [current.right, current.left]
+        else:
+            operands.append(current)
+    return operands
 
 
 def _after_fixed_text(prefix: str, follower: ast.AST | None) -> list[str]:
@@ -341,7 +348,7 @@ def _chosen_by_input(
         if name in seen:
             continue
         seen.add(name)
-        for value in assigned.get(name, ()):
+        for value in assigned.get(name, [])[:50]:
             wording.append(ast.unparse(value))
             if _chosen_by_input(_leading_names(value), params, assigned, wording, seen):
                 return True
@@ -421,7 +428,10 @@ def _ssrf_sink(ctx: AnalyzerContext, path: str, content: str) -> tuple[bool, str
     if path.endswith(".py"):
         tree = _cached_ast(ctx, path, content)
         if tree is not None:
-            line = _python_ssrf_line(tree)
+            try:
+                line = _python_ssrf_line(tree)
+            except RecursionError:  # an expression built to be deep; the other files still count
+                line = None
             if line is None:
                 return False, ""
             # Split as the parser counts lines: `splitlines()` also breaks at a
@@ -493,7 +503,7 @@ def _only_fixed_servers(content: str) -> bool:
 
     try:
         parsed = json.loads(content)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return False
     if not isinstance(parsed, dict):
         return False
@@ -528,7 +538,7 @@ def _find_hardcoded_env_secret(content: str) -> str | None:
     """Return the offending env key name if an MCP config hardcodes a secret in ``env``."""
     try:
         parsed = json.loads(content)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         parsed = None
 
     if isinstance(parsed, dict):

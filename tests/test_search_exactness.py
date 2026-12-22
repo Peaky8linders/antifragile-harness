@@ -6,6 +6,10 @@ helpers now read the literal text a pattern requires, find the lines that
 contain it with substring search, and run the regex only there. That is only
 acceptable if no result changes, so each test here compares the fast path with
 the plain loop it replaced, over every pattern the analyzers actually use.
+
+One difference is on purpose. A line longer than ``_LONG_LINE`` is matched in
+windows, because one such line could hold a scan for hours. The second half of
+this file says what that keeps and what it gives up.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -137,7 +142,12 @@ TRICKY_PATTERNS = [
 def corpus() -> AnalyzerContext:
     files = dict(TRICKY_FILES)
     for rel in ("scanner/analyzers/_base.py", "scanner/analyzers/security_controls.py", "README.md"):
-        files[f"repo/{rel}"] = (REPO / rel).read_text(encoding="utf-8")
+        # Paragraphs folded, so that every line is one the plain loop has to agree on.
+        files[f"repo/{rel}"] = "\n".join(
+            line[start:start + _base._LONG_LINE]
+            for line in (REPO / rel).read_text(encoding="utf-8").split("\n")
+            for start in range(0, max(1, len(line)), _base._LONG_LINE)
+        )
     sample = build_analyzer_context(REPO / "tests" / "fixtures" / "sample_project")
     files.update({f"sample/{path}": content for path, content in sample.files.items()})
     return AnalyzerContext(files=files, file_list=sorted(files))
@@ -341,3 +351,113 @@ def test_evidence_does_not_depend_on_the_hash_seed(tmp_path: Path) -> None:
     assert outputs[0] == outputs[1] == outputs[2]
     names = {component["name"] for component in outputs[0]}
     assert "Input validation on model endpoints" in names, "the test project must reach the code under test"
+
+
+# ─── Long lines ─────────────────────────────────────────────────────────────
+
+LONG = _base._LONG_LINE
+
+
+def _in_long_line(pattern: str, line: str) -> bool:
+    ctx = AnalyzerContext(files={"app/bundle.js": line}, file_list=["app/bundle.js"])
+    return bool(search_files(ctx, pattern))
+
+
+@pytest.mark.parametrize("before", [0, 1, LONG // 2 - 5, LONG // 2, LONG - 8, LONG - 1, LONG, LONG + 1, 5 * LONG + 7])
+@pytest.mark.parametrize("pattern", [r"torch\.load\s*\(", r"\btorch\b.*\bmodel\b", r"load(?!ing)", r"model'\)$|model'\)\s", r"tor.h"])
+def test_a_match_is_found_wherever_it_stands_in_a_long_line(before: int, pattern: str) -> None:
+    for after in (0, 3 * LONG):
+        line = "x " * (before // 2) + "x" * (before % 2) + " torch.load('model')" + " y" * (after // 2)
+        assert _in_long_line(pattern, line), (before, after)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "line"),
+    [
+        # A window's edge is not the edge of a word, of the line, or of what follows.
+        (r"\bopenai\b", "a" * (LONG - 6) + "openaix" + "a" * LONG),
+        (r"openai$", "a" * (LONG - 6) + "openai" + "a" * LONG),
+        (r"openai(?!x)", "a" * (LONG - 6) + "openaix" + "a" * LONG),
+        (r"^openai", "a" * (LONG // 2) + "openai" + "a" * LONG),
+        (r"(?<!a)openai", "a" * (LONG // 2) + "openai" + "a" * LONG),
+    ],
+)
+def test_the_edge_of_a_window_is_never_mistaken_for_an_edge_of_the_text(pattern: str, line: str) -> None:
+    assert not re.search(pattern, line), "the sample must not match in the plain loop"
+    assert not _in_long_line(pattern, line)
+
+
+def test_an_ordinary_line_is_never_cut_because_another_one_is_long() -> None:
+    line = "log.info('" + "y" * 340 + "'); db.delete(row)"
+    for before in range(140, 620, 20):
+        text = f"start\n{'y' * before} = 1\n    {line}\nLOGO = '{'z' * 700}'\nend"
+        found = _base.bounded_search(re.compile(r"^(?!\s*@)[^\n]*\.delete\(", re.MULTILINE), text)
+        assert found and "log.info" in found.group(0), before
+
+
+def test_what_a_look_ahead_excludes_may_stand_behind_the_edge() -> None:
+    pattern = re.compile(r"\bfetch\(\s*(?!request)")
+    for size in range(LONG - 30, LONG + 5):
+        text = 'x = "' + "a" * size + '"; fetch(request); y = "' + "b" * LONG + '"'
+        assert _base.bounded_search(pattern, text) is None, size
+
+
+def test_a_safeguard_far_along_a_long_line_still_counts() -> None:
+    """For a safeguard a miss is not caution: it turns into a finding."""
+    from scanner.analyzers.lethal_trifecta import _OVERSIGHT_GATE_PATTERNS, _has_match
+
+    line = "The confidence " + "word " * 140 + "must pass the threshold"
+    assert _has_match(line, _OVERSIGHT_GATE_PATTERNS, far=True)[0]
+    assert not _has_match(line, _OVERSIGHT_GATE_PATTERNS)[0]
+    assert not _has_match("threshold " + "word " * 140 + "confidence", [r"confidence.*?threshold"], far=True)[0]
+
+
+def test_words_a_paragraph_apart_are_not_one_match() -> None:
+    """`accurate ... limited`, 700 characters apart in a README, was evidence of rate limiting."""
+    assert not _in_long_line(r"rate.*limit", "accurate " + "word " * 140 + "limited")
+    assert _in_long_line(r"rate.*limit", "word " * 200 + "rate of the limit" + " word" * 200)
+
+
+# What each pattern takes longest on: its own beginning, over and over, on one line.
+CRAFTED = [
+    (r"vault|aws.*secrets.*manager|SecretStr", "awsasecrets "),
+    (r"mlflow.*log.*dataset|data.*provenance|data.*lineage", "mlflow log "),
+    (r"audit.*trail|decision.*log|log.*(approv|reject|verdict)", "log"),
+    (r"messages\.create\([^)]*\btools\s*=", "messages.create("),
+    (r"log.*(predict|inference|response)|inference.*log|request.*log.*response", "request log "),
+]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "rewritten"),
+    [
+        (r"vault|aws.*secrets.*manager", r"vault|aws(?>.*?secrets).*manager"),
+        (r"a.*?b.*?c.*?d", r"a(?>.*?b)(?>.*?c).*?d"),
+        # Left alone: one wildcard, a wildcard inside a group, or a middle that can stretch.
+        (r"route.*human|human.*fallback", None),
+        (r"environ\[(.*?(KEY|TOKEN)).*?\]", None),
+        (r"a.*\w+.*b", None),
+        (r"x[.*].*y", None),
+        (r"a\.*b.*c", None),
+        (r"[]|.*].*a.*[^]|]+.*b", None),
+        # The kept middle would hold text that the end needs.
+        (r"a.*(?:foobar|foo).*bar", None),
+        (r"x.*logs?.*s", None),
+        (r"A.*foo\s*.*\sbar", None),
+    ],
+)
+def test_only_the_patterns_that_go_back_for_nothing_are_rewritten(pattern: str, rewritten: str | None) -> None:
+    assert _base.one_pass(pattern) == (rewritten or pattern)
+
+
+@pytest.mark.parametrize(("pattern", "unit"), CRAFTED)
+def test_a_crafted_line_takes_time_in_step_with_its_length(pattern: str, unit: str) -> None:
+    line = unit * (400_000 // len(unit))
+    ctx = AnalyzerContext(files={"src/a.py": line, "docs/a.md": line}, file_list=["src/a.py", "docs/a.md"])
+    start = time.perf_counter()
+    search_files(ctx, pattern)
+    search_files_with_lines(ctx, pattern)
+    search_code_files(ctx, pattern)
+    _base.bounded_search(re.compile(pattern), line)
+    # The plain loop needs hours for the first of these.
+    assert time.perf_counter() - start < 20

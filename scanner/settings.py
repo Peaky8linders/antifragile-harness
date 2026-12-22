@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import os
 import re
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -129,10 +128,11 @@ def _coerce_bool(value: object) -> bool | None:
 
 def _read_toml(path: Path) -> dict:
     """Read the ``[scanner]`` table from a TOML file; ``{}`` on any problem."""
+    from scanner.agent_files import read_toml  # the project's own file: it may be anything
+
     try:
-        with path.open("rb") as fh:
-            data = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError):
+        data = read_toml(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # not TOML, or not UTF-8
         return {}
     section = data.get("scanner")
     if isinstance(section, dict):
@@ -232,7 +232,7 @@ _SETTINGS_HEADER = (
     "# `antifragile-scan --set mode=assisted`.\n"
 )
 _HEADER_LINES = frozenset(_SETTINGS_HEADER.splitlines())
-_TABLE_HEADER = re.compile(r"""^\s*\[\[?\s*[A-Za-z0-9_.\-"' ]+\s*\]\]?\s*(#.*)?$""")
+_TABLE_HEADER = re.compile(r"""^\s*\[\[?[A-Za-z0-9_.\-"' \t]+\]\]?\s*(#.*)?$""")
 _OWN_TOP_LEVEL_KEYS = frozenset({"mode", "auto_apply"})
 
 

@@ -340,21 +340,94 @@ def _expands_reasonably(value: Any) -> bool:
     return True
 
 
+_FLOW_BRACKET_RE = re.compile(r"[\[\]{}]")
+_MAX_FLOW_DEPTH = 200
+
+
+def _nests_too_deep(text: str) -> bool:
+    """YAML inside hundreds of open brackets: reading it takes time that grows with their square."""
+    depth = 0
+    for bracket in _FLOW_BRACKET_RE.finditer(text):
+        depth = depth + 1 if bracket.group(0) in "[{" else max(0, depth - 1)
+        if depth > _MAX_FLOW_DEPTH:
+            break
+    else:
+        return False
+    # So many brackets can also stand in comments, scripts or quoted text. Only YAML's own count.
+    depth = 0
+    try:
+        for token in yaml.scan(text, Loader=yaml.SafeLoader):
+            if isinstance(token, (yaml.FlowSequenceStartToken, yaml.FlowMappingStartToken)):
+                depth += 1
+            elif isinstance(token, (yaml.FlowSequenceEndToken, yaml.FlowMappingEndToken)):
+                depth -= 1
+            if depth > _MAX_FLOW_DEPTH:
+                return True
+    except Exception:  # noqa: BLE001 - not YAML: the loader will say so
+        return False
+    return False
+
+
+class BoundedLoader(yaml.SafeLoader):
+    """SafeLoader that stops when merge keys (``<<: [*a, *a]``) multiply.
+
+    PyYAML copies merged pairs while it builds the document, so ten lines that
+    each merge the one before ten times are ten billion pairs before anyone can
+    look at the result.
+    """
+
+    merged = 0
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        before = len(node.value)
+        super().flatten_mapping(node)
+        self.merged += max(0, len(node.value) - before)
+        if self.merged > _MAX_EXPANDED_NODES:
+            raise yaml.YAMLError("merge keys expand beyond any real configuration")
+
+
+def yaml_documents(text: str, loader: Any = BoundedLoader) -> list[Any]:
+    """The documents of a YAML file; none when it cannot be read.
+
+    PyYAML raises more than ``YAMLError``: a date that does not exist
+    (``2026-02-30``) is a ``ValueError``, ``!!timestamp soon`` an
+    ``AttributeError``, and deep nesting a ``RecursionError``. A file from the
+    scanned project must not choose which of them stops a check.
+    """
+    if _nests_too_deep(text):
+        return []
+    try:
+        documents = list(yaml.load_all(text, Loader=loader))
+    except Exception:  # noqa: BLE001 - see above
+        return []
+    return [document for document in documents if _expands_reasonably(document)]
+
+
+def read_toml(text: str) -> dict[str, Any]:
+    """The parsed TOML. Raises ``tomllib.TOMLDecodeError`` for anything that cannot be read."""
+    if _too_many_key_dots(text):
+        raise tomllib.TOMLDecodeError("a key has more than a thousand parts")
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        raise
+    except (RecursionError, ValueError) as exc:  # nested too deep, or a number of thousands of digits
+        raise tomllib.TOMLDecodeError(f"cannot be read ({type(exc).__name__})") from None
+
+
 def parse_config(path: str, text: str) -> Any | None:
     """The parsed file, or None when it cannot be read as its format."""
     text = text.removeprefix("\ufeff")
     low = path.lower()
     try:
         if low.endswith(".toml"):
-            if _too_many_key_dots(text):
-                return None
-            return tomllib.loads(text)
+            return read_toml(text)
         if low.endswith((".yaml", ".yml")):
-            parsed = yaml.safe_load(text)
-            return parsed if _expands_reasonably(parsed) else None
+            documents = yaml_documents(text)
+            return documents[0] if len(documents) == 1 else None
         try:
             return json.loads(text)
         except ValueError:
             return json.loads(_plain_json(text))
-    except (ValueError, yaml.YAMLError, RecursionError):
+    except (ValueError, RecursionError):
         return None

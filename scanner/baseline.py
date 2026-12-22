@@ -114,7 +114,7 @@ def _load_baseline(baseline_path: Path) -> dict[str, Any]:
     try:
         raw = baseline_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"Invalid baseline JSON in {baseline_path}: {exc}") from exc
 
     if not isinstance(data, dict) or "overall_score" not in data or "dimension_scores" not in data:

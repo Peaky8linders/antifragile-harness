@@ -640,3 +640,39 @@ def test_tool_regulatory_applicability_dates_and_validation() -> None:
     assert "error" in tool_regulatory_applicability("unknown_tier", "provider", as_of="2026-10-01")
     assert "error" in tool_regulatory_applicability("limited_risk", "affected_person", as_of="2026-10-01")
     assert "error" in tool_regulatory_applicability("limited_risk", "provider", as_of="not-a-date")
+
+
+@pytest.mark.parametrize("variable", ["PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "CURSOR_PLUGIN_ROOT"])
+@pytest.mark.parametrize("path", [".", "./", "skills"])
+def test_the_plugins_own_folder_is_not_taken_for_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, path: str
+) -> None:
+    """An Agent Plugins client starts the server inside the plugin folder.
+
+    The default path "." then checked this plugin and reported on it as if it
+    were the founder's project.
+    """
+    from scanner.mcp_server import _validate_scan_path
+
+    plugin, project = tmp_path / "plugin", tmp_path / "project"
+    (plugin / "skills").mkdir(parents=True)
+    (plugin / "scanner").mkdir()
+    (plugin / "scanner" / "mcp_server.py").write_text("", encoding="utf-8")
+    project.mkdir()
+    monkeypatch.setenv(variable, str(plugin))
+    monkeypatch.chdir(plugin)
+    with pytest.raises(ValueError, match="absolute path of the project"):
+        _validate_scan_path(path)
+    assert _validate_scan_path(str(project)) == project.resolve()
+    assert _validate_scan_path(str(plugin)) == plugin.resolve()  # asked for by name: its own developers do
+
+    # Another tool's PLUGIN_ROOT, and a value that is no folder, say nothing about us.
+    monkeypatch.chdir(project)
+    for value in (str(project), ".", " ", "${PLUGIN_ROOT}"):
+        monkeypatch.setenv(variable, value)
+        assert _validate_scan_path(".") == project.resolve()
+    monkeypatch.setenv(variable, str(plugin))
+
+    # Claude Code sets the variable too, and starts the server in the project.
+    monkeypatch.chdir(project)
+    assert _validate_scan_path(".") == project.resolve()

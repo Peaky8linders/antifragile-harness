@@ -33,6 +33,7 @@ from scanner.analyzers._base import (
     parse_python_imports,
     search_code_files,
 )
+from scanner.analyzers._model_access import model_access
 
 logger = structlog.get_logger(__name__)
 
@@ -171,6 +172,13 @@ def _detect_llm(ctx: AnalyzerContext) -> tuple[bool, list[tuple[str, str]]]:
                 continue
             evidence.append((path, line))
             break  # one file per pattern
+
+    # Any other provider, and requests sent straight to a model's address
+    seen = {path for path, _ in evidence}
+    for use in model_access(ctx).uses:
+        if use.path not in seen:
+            seen.add(use.path)
+            evidence.append((use.path, use.evidence))
 
     # System prompt heuristic (LLM-context or prompt-asset files only)
     llm_context = {path for path, _ in evidence}

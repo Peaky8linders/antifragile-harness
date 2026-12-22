@@ -15,6 +15,8 @@ from typing import Literal
 
 import yaml
 
+from scanner.agent_files import BoundedLoader, yaml_documents
+from scanner.analyzers._agent_common import as_dict, as_list, as_text
 from scanner.analyzers._base import (
     AnalyzerContext,
     AnalyzerResult,
@@ -23,7 +25,7 @@ from scanner.analyzers._base import (
 )
 
 
-class _CfnSafeLoader(yaml.SafeLoader):
+class _CfnSafeLoader(BoundedLoader):
     """SafeLoader subclass that tolerates CloudFormation intrinsic tags.
 
     CFN templates use tags like `!Ref`, `!Sub`, `!GetAtt`, `!Join` that
@@ -53,11 +55,7 @@ def _parse_yaml_documents(content: str) -> list[dict]:
     function tags (!Ref, !Sub, etc.) still parse. K8s manifests do not
     use custom tags, so this is strictly additive for that case.
     """
-    try:
-        docs = list(yaml.load_all(content, Loader=_CfnSafeLoader))
-    except yaml.YAMLError:
-        return []
-    return [d for d in docs if isinstance(d, dict)]
+    return [d for d in yaml_documents(content, _CfnSafeLoader) if isinstance(d, dict)]
 
 
 def _is_cfn(doc: dict) -> bool:
@@ -84,10 +82,9 @@ def _finding(
 
 def _analyze_cfn(docs: list[dict], path: str) -> list[Finding]:
     findings: list[Finding] = []
-    resources = docs[0].get("Resources", {}) if docs else {}
-    types = {r.get("Type") for r in resources.values() if isinstance(r, dict)}
-    ai_types = {t for t in types
-                if t and (t.startswith("AWS::SageMaker::") or t.startswith("AWS::Bedrock::"))}
+    resources = as_dict(docs[0].get("Resources")) if docs else {}
+    types = {r["Type"] for r in resources.values() if isinstance(r, dict) and isinstance(r.get("Type"), str)}
+    ai_types = {t for t in types if t.startswith(("AWS::SageMaker::", "AWS::Bedrock::"))}
     has_cloudtrail = "AWS::CloudTrail::Trail" in types
     object_locked_bucket = any(
         r.get("Type") == "AWS::S3::Bucket"
@@ -99,10 +96,7 @@ def _analyze_cfn(docs: list[dict], path: str) -> list[Finding]:
     for r in resources.values():
         if not isinstance(r, dict):
             continue
-        tags = r.get("Properties", {}).get("Tags", [])
-        if not isinstance(tags, list):
-            continue
-        for tag in tags:
+        for tag in as_list(as_dict(r.get("Properties")).get("Tags")):
             if isinstance(tag, dict) and tag.get("Key") == "ai-act-risk-tier":
                 has_risk_tier_tag = True
 
@@ -157,12 +151,12 @@ def _analyze_k8s_docs(docs: list[dict], path: str) -> list[Finding]:
 
     # Resource-level checks on each Deployment
     for d in deployments:
-        meta = d.get("metadata") or {}
-        labels = meta.get("labels") or {}
-        name = meta.get("name", "unknown")
-        spec = (d.get("spec") or {}).get("template", {}).get("spec", {})
-        sec_ctx = spec.get("securityContext", {}) or {}
-        containers = spec.get("containers", []) or []
+        meta = as_dict(d.get("metadata"))
+        labels = as_dict(meta.get("labels"))
+        name = as_text(meta.get("name")) or "unknown"
+        spec = as_dict(as_dict(as_dict(d.get("spec")).get("template")).get("spec"))
+        sec_ctx = as_dict(spec.get("securityContext"))
+        containers = [as_dict(c) for c in as_list(spec.get("containers"))]
 
         if labels.get("ai-act.eu/risk-tier"):
             findings.append(_finding(
