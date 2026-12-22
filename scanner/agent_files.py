@@ -404,15 +404,13 @@ def yaml_documents(text: str, loader: Any = BoundedLoader) -> list[Any]:
 
 
 def read_toml(text: str) -> dict[str, Any]:
-    """The parsed TOML. Raises ``tomllib.TOMLDecodeError`` for anything that cannot be read."""
+    """The parsed TOML. Raises ``ValueError`` for anything that cannot be read."""
     if _too_many_key_dots(text):
-        raise tomllib.TOMLDecodeError("a key has more than a thousand parts")
+        raise ValueError("a key has more than a thousand parts")
     try:
         return tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
-        raise
-    except (RecursionError, ValueError) as exc:  # nested too deep, or a number of thousands of digits
-        raise tomllib.TOMLDecodeError(f"cannot be read ({type(exc).__name__})") from None
+    except RecursionError:
+        raise ValueError("nested too deep") from None
 
 
 def parse_config(path: str, text: str) -> Any | None:

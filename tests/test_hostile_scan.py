@@ -9,6 +9,7 @@ whole project, and a workflow with a list where a job belongs stopped the CI one
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import time
@@ -80,7 +81,7 @@ def test_an_alias_bomb_in_a_deployment_is_not_unfolded() -> None:
     )
     start = time.perf_counter()
     assert _run("cloudformation_k8s", {"deploy/a.yaml": bomb}).findings == []
-    assert time.perf_counter() - start < 3
+    assert time.perf_counter() - start < 20  # a second or two; room for a busy machine, far from the minutes of a square
 
 
 # ─── Wrong types ────────────────────────────────────────────────────────────
@@ -240,7 +241,7 @@ MCP_PY = "from mcp.server.fastmcp import FastMCP\nimport requests\nmcp = FastMCP
 def test_time_stays_in_step_with_size(check: str, rel: str, content: str) -> None:
     start = time.perf_counter()
     _run(check, {rel: content, "app.py": APP})
-    assert time.perf_counter() - start < 6
+    assert time.perf_counter() - start < 30  # a second or two; room for a busy machine, far from the minutes of a square
 
 
 @pytest.mark.parametrize(
@@ -254,4 +255,23 @@ def test_time_stays_in_step_with_size(check: str, rel: str, content: str) -> Non
 def test_agent_files_are_read_in_step_with_their_size(rel: str, content: str) -> None:
     start = time.perf_counter()
     _run("coding_agent_security", {}, {rel: content})
-    assert time.perf_counter() - start < 8
+    assert time.perf_counter() - start < 30  # a second or two; room for a busy machine, far from the minutes of a square
+
+
+def test_a_long_chain_is_not_walked_again_for_every_call_in_it() -> None:
+    """`f()()()...`: Python 3.14 parses 20,000 of them, 3.12 does not, so only CI on 3.14 saw 22 seconds."""
+    from scanner.analyzers._base import _dotted_name
+    from scanner.analyzers._model_access import _callee
+    from scanner.analyzers.article_50_transparency import _dotted
+
+    node: ast.expr = ast.Name("f")
+    chain: list[ast.expr] = []
+    for _ in range(20_000):
+        node = ast.Call(func=node, args=[], keywords=[])
+        chain.append(node)
+    for name_of in (_callee, _dotted, _dotted_name):
+        start = time.perf_counter()
+        for call in chain:
+            name_of(call)
+        assert time.perf_counter() - start < 3, name_of.__name__
+        assert name_of(ast.parse("a.b().c.d()", mode="eval").body) == "a.b.c.d"

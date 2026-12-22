@@ -1105,7 +1105,7 @@ def _has_docstring(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) 
 def _dotted_name(node: ast.AST) -> str:
     """`router.post` for ``@router.post(...)``. A loop: a planted name can be a thousand parts long."""
     parts: list[str] = []
-    while len(parts) < 50:
+    for _ in range(100):
         if isinstance(node, ast.Call):
             node = node.func
         elif isinstance(node, ast.Attribute):

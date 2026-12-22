@@ -532,7 +532,7 @@ def _is_product_code(path: str) -> bool:
 def _dotted(node: ast.AST) -> str:
     """Flatten a Name/Attribute/Call target to its dotted identifier."""
     parts: list[str] = []
-    while len(parts) < 200:  # a loop: a planted chain of calls can be thousands long
+    for _ in range(200):  # steps, not parts: a planted chain of calls can be thousands long
         if isinstance(node, ast.Attribute):
             parts.append(node.attr)
             node = node.value

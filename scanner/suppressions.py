@@ -27,7 +27,6 @@ touches the network.
 
 from __future__ import annotations
 
-import tomllib
 from collections.abc import Iterable
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -56,7 +55,7 @@ def load_rules(root: str | Path) -> tuple[list[SuppressionRule], list[str]]:
         return [], []
     except (OSError, UnicodeDecodeError) as exc:
         return [], [f"Could not read {path.name} ({exc.__class__.__name__}); no suppressions were applied."]
-    except tomllib.TOMLDecodeError as exc:
+    except ValueError as exc:
         return [], [f"{path.name} is not valid TOML ({exc}); no suppressions were applied."]
 
     entries = data.get("suppress", [])
