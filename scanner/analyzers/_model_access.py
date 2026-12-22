@@ -487,7 +487,7 @@ def _callee(node: ast.expr) -> str:
     """`client.chat.complete` for the function of a call; calls on the way are looked through."""
     parts: list[str] = []
     current: ast.AST = node
-    while len(parts) < 12:
+    for _ in range(24):  # steps, not parts: `f()()()...` can be thousands of calls without a name
         if isinstance(current, ast.Attribute):
             parts.append(current.attr)
             current = current.value
