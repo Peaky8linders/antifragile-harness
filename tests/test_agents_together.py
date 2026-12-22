@@ -34,6 +34,9 @@ SEVERAL = {
     "one after the other": RUN + (
         "async def report(q):\n    draft = await Runner.run(writer, q)\n    return await Runner.run(checker, draft.final_output)\n"
     ),
+    "through one state": RUN + (
+        "async def go(state):\n    state['draft'] = (await Runner.run(writer, state['q'])).final_output\n    return await Runner.run(checker, state['draft'])\n"
+    ),
     "one from another's tool": PYDANTIC + (
         "@front.tool\nasync def ask(ctx, q: str) -> str:\n    r = await back.run(q)\n    return r.output\n\nfront.run_sync('hi')\n"
     ),
@@ -62,6 +65,12 @@ ONE = {
     ),
     "two asked the same question": RUN + (
         "async def both(q):\n    a, b = await asyncio.gather(Runner.run(writer, q), Runner.run(checker, q))\n    return a.final_output, b.final_output\n"
+    ),
+    "two that write to one state": RUN + (
+        "async def go(state):\n    state['w'] = (await Runner.run(writer, state['q'])).final_output\n    state['c'] = (await Runner.run(checker, state['q'])).final_output\n    return state\n"
+    ),
+    "two that write to one object": RUN + (
+        "async def go(ctx):\n    ctx.first = (await Runner.run(writer, ctx.q)).final_output\n    ctx.second = (await Runner.run(checker, ctx.q)).final_output\n    return ctx\n"
     ),
     "one run twice": RUN + "async def go(q):\n    r = await Runner.run(writer, q)\n    return await Runner.run(writer, r.final_output)\n",
     "a crew of one": CREW + "Crew(agents=[writer], tasks=t).kickoff()\n",

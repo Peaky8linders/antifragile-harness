@@ -11,7 +11,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from scanner.analyzers._agent_code import RUNS, holders, names_used, walk
+from scanner.analyzers._agent_code import RUNS, Held, holders, names_used, walk
 from scanner.analyzers._agent_common import label
 from scanner.analyzers._agent_path_model import Place, ways_in
 from scanner.analyzers._agent_project_py import (
@@ -19,7 +19,6 @@ from scanner.analyzers._agent_project_py import (
     Made,
     Project,
     Unit,
-    called,
     dispatches,
     keyword_of,
     last_of,
@@ -55,9 +54,15 @@ _SESSIONS = frozenset({
     "send_message_stream",
 })
 # What an answer is made of. `if block.type == "text"` reads it, `if plan.action == "refund"` obeys it.
-_SHAPE_RE = re.compile(
-    r"(?!.*(?:action|intent|command|route|next|decision|tool|operation))"
-    r"(?:.*_)?(?:type|kind|role|status|reason|event|object|level|language|lang|format|mode|state|index|id)|.*(?:Type|Kind|Reason|Status|State|Id)",
+SHAPE_RE = re.compile(
+    r"(?!.{0,60}(?:action|intent|command|route|next|decision|tool|operation))"
+    r"(?:.{0,60}_)?(?:type|kind|role|status|reason|event|object|level|language|lang|format|mode|state|index|id)|.{0,60}(?:Type|Kind|Reason|Status|State|Id)",
+)
+# `if label == "spam": count()` sorts, `if intent == "refund": ...` and `if answer == "yes": send()` act.
+_ROUTES_RE = re.compile(r"action|intent|command|route|next|decision|tool|operation|step|task|agent|goto|function|method|choice", re.IGNORECASE)
+_ACTS_RE = re.compile(
+    r"(?:send|delete|remove|refund|pay|transfer|cancel|create|update|post|publish|deploy|execute|run|approve|reject|close|open|book|order|charge"
+    r"|grant|revoke|merge|push|write|call|notify|escalate|submit|invite|ban|block)(?:_|$|[A-Z])"
 )
 HANDS_OVER_TO = frozenset({"handoffs", "sub_agents", "subagents", "managed_agents", "can_handoff_to"})
 _MAX_CALLS = 200
@@ -86,15 +91,12 @@ class Site:
     maker: ast.Call | None = None
     maker_path: str = ""
     loop: list[Unit] = field(default_factory=list)  # where a loop written by hand starts the tools
+    made_by: str = ""  # what made it, by the library's own name: `Agent`, `create_react_agent`, `compile` for a graph
 
     @property
     def agent(self) -> str:
         """Tells this agent from others: what made it, or the function that is its loop."""
         return str(id(self.maker) if self.maker is not None else id(self.unit))
-
-    @property
-    def made_by(self) -> str:
-        return last_of(called(self.maker)) if self.maker is not None else ""
 
     @property
     def place(self) -> tuple[str, int]:
@@ -269,7 +271,7 @@ class Finder:
                 chosen = first.elts[0] if isinstance(first, (ast.List, ast.Tuple)) and first.elts else first
             else:
                 continue
-            if chosen is not None and not isinstance(chosen, (ast.JoinedStr, ast.Constant)) and names_used(chosen) & held.keys():
+            if chosen is not None and not isinstance(chosen, (ast.JoinedStr, ast.Constant)) and held.of(names_used(chosen)):
                 return Site(unit, asks[0][0], [text for _call, texts in asks for text in texts], loop=[unit])
         return None
 
@@ -281,59 +283,55 @@ class Finder:
         below: set[int] = set()  # agents that another one hands over to, or uses as a tool
         for path in paths:
             here = [(unit, call) for unit in project.units(path) for call in unit.calls if project.makes_agent(path, call)]
-            team = any(last_of(called(call)) in TEAMS for _unit, call in here)
+            team = any(project.kind_of(path, call) in TEAMS for _unit, call in here)
             for unit, call in here:
                 made.append((unit, call))
                 self.known.add(path)
-                if team and last_of(called(call)) not in TEAMS:
+                if team and project.kind_of(path, call) not in TEAMS:
                     below.add(id(call))
                 for keyword in call.keywords:
                     if keyword.arg in HANDS_OVER_TO | {"agent", "agents", "tools", "members", "participants"}:
                         for inner in walk(keyword.value):
-                            other = project.maker(path, inner, unit) if isinstance(inner, (ast.Name, ast.Attribute, ast.Call)) else None
-                            if other and other[0] is not call:
-                                below.add(id(other[0]))
+                            others = project.makers(path, inner, unit) if isinstance(inner, (ast.Name, ast.Attribute, ast.Call)) else []
+                            below |= {id(other[0]) for other in others if other[0] is not call}
             for unit in project.units(path):
                 for call in unit.calls:
-                    site = self._run(unit, call)
-                    if site:
-                        self.sites.append(site)
-                        self.known.add(path)
+                    self.sites += self._run(unit, call)
         run = {id(site.maker) for site in self.sites if site.maker is not None}
         for unit, call in made:  # started by its framework, as Google's ADK does with `root_agent`, or by code not found here
             if id(call) not in run and id(call) not in below:
-                self.sites.append(Site(unit if unit.name else Unit(unit.path, "", call, []), call, [], call, unit.path))
+                kind = project.kind_of(unit.path, call)
+                self.sites.append(Site(unit if unit.name else Unit(unit.path, "", call, []), call, [], call, unit.path, made_by=kind))
         for site in self.sites:
             if site.made_by == "compile":
                 self._explained |= {id(step) for step in project.steps(site.maker_path)}
 
-    def _run(self, unit: Unit, call: ast.Call) -> Site | None:
-        """``Runner.run(agent, q)``, ``agent.invoke(...)``, ``Crew(...).kickoff()``, ``agent(q)``, ``query(prompt=...)``."""
+    def _run(self, unit: Unit, call: ast.Call) -> list[Site]:
+        """``Runner.run(agent, q)``, ``agent.invoke(...)``, ``Crew(...).kickoff()``, ``agent(q)``, ``query(prompt=...)``: one site per agent it can be."""
         project, name = self.project, _callee(call.func)
         last = last_of(name)
-        if last == "query" and project.imports(unit.path).get(name.split(".")[0], ("", ""))[0].startswith("claude_agent_sdk"):
-            return Site(unit, call, [*call.args, *(k.value for k in call.keywords if k.arg == "prompt")])
+        module, original = project.origin(unit.path, name) if last not in RUN_CALLS and "." not in name else ("", "")
+        if (module or project.origin(unit.path, name)[0] if last == "query" else module).startswith("claude_agent_sdk") and (original or last) == "query":
+            return [Site(unit, call, [*call.args, *(k.value for k in call.keywords if k.arg == "prompt")])]
         text = [k.value for k in call.keywords if k.arg in _RUN_FIELDS]
         if last not in RUN_CALLS and last != "query":  # an agent called like a function
-            if not name_of(call.func) or project.makes_agent(unit.path, call):
-                return None
-            itself = project.maker(unit.path, call.func, unit)
-            return self._site(unit, call, [*call.args[:1], *text], itself) if itself else None
+            if not (name_of(call.func) or isinstance(call.func, ast.Subscript)) or project.makes_agent(unit.path, call):
+                return []
+            return [self._site(unit, call, [*call.args[:1], *text], made) for made in project.makers(unit.path, call.func, unit)]
         if not isinstance(call.func, ast.Attribute):
-            return None
+            return []
         handed = keyword_of(call, "agent", "starting_agent")
         for number, value in enumerate([call.func.value, *call.args[:1], *([handed] if handed is not None else [])]):
-            made = project.maker(unit.path, value, unit)
-            if made and (last == "query") == (last_of(called(made[0])) == "ClaudeSDKClient"):
-                return self._site(unit, call, [*(call.args[1:2] if number == 1 else call.args[:1]), *text], made)
-        return None
+            found = [m for m in project.makers(unit.path, value, unit) if (last == "query") == (project.kinds.get(id(m[0])) == "ClaudeSDKClient")]
+            if found:
+                return [self._site(unit, call, [*(call.args[1:2] if number == 1 else call.args[:1]), *text], made) for made in found]
+        return []
 
-    @staticmethod
-    def _site(unit: Unit, call: ast.Call, given: list[ast.expr], made: Made) -> Site:
+    def _site(self, unit: Unit, call: ast.Call, given: list[ast.expr], made: Made) -> Site:
         maker, path = made
         if any(inner is maker for inner in unit.calls):  # `Crew(tasks=[...]).kickoff()`, `Agent(task=text).run()`
             given = [*given, *(k.value for k in maker.keywords if k.arg in _RUN_FIELDS)]
-        return Site(unit, call, given, maker, path)
+        return Site(unit, call, given, maker, path, made_by=self.project.kinds.get(id(maker), ""))
 
     # What cannot be followed
 
@@ -342,28 +340,30 @@ class Finder:
         project = self.project
         if self.model_files and unit.calls and dispatches(unit):
             return next(iter(starts_tools(unit) or unit.calls)).lineno
+        used = {id(site.maker) for site in self.sites}
         for call in unit.calls:
-            if last_of(_callee(call.func)) in _PY_MODEL_CALLS and tools_given(project, unit.path, call) and not project.makes_agent(unit.path, call):
+            if id(call) not in used and last_of(_callee(call.func)) in _PY_MODEL_CALLS and tools_given(project, unit.path, call) and not project.makes_agent(unit.path, call):
                 return 0 if _forced(project, unit.path, call) else call.lineno
         asks = {id(c): "model" for c in self.asks(unit)}
-        held = holders(unit.nodes, asks) if asks else {}
-        return self._obeys(unit, set(held)) if held else 0
+        held = holders(unit.nodes, asks) if asks else None
+        return self._obeys(unit, held) if held else 0
 
     @staticmethod
-    def _obeys(unit: Unit, held: set[str]) -> int:
+    def _obeys(unit: Unit, held: Held) -> int:
         """The line where a word of the model picks the branch: ``if plan.action == "refund": refund()`` ... ``elif``."""
         seen: dict[str, set[str]] = {}
         first: dict[str, int] = {}
         for node in unit.nodes:
-            if isinstance(node, ast.Match) and names_used(node.subject) & held and not _SHAPE_RE.fullmatch(_word_in(node.subject)):
+            if isinstance(node, ast.Match) and held.of(names_used(node.subject)) and _ROUTES_RE.search(word_in(node.subject)):
                 return node.lineno
             test = node.test if isinstance(node, ast.If) else None
             if not (isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Eq) and isinstance(test.comparators[0], ast.Constant)):
                 continue
-            word = _word_in(test.left)
-            if not word or _SHAPE_RE.fullmatch(word) or not names_used(test.left) & held:
+            word = word_in(test.left)
+            if not word or SHAPE_RE.fullmatch(word) or not held.of(names_used(test.left)):
                 continue
-            if any(isinstance(i, ast.Call) for part in node.body for i in walk(part)):  # type: ignore[attr-defined]
+            calls = [last_of(_callee(i.func)) for part in node.body for i in walk(part) if isinstance(i, ast.Call)]  # type: ignore[attr-defined]
+            if calls and (_ROUTES_RE.search(word) or any(_ACTS_RE.match(name) for name in calls)):
                 seen.setdefault(word, set()).add(str(test.comparators[0].value)[:80])
                 first.setdefault(word, node.lineno)  # type: ignore[attr-defined]
                 if len(seen[word]) > 1:
@@ -371,17 +371,19 @@ class Finder:
         return 0
 
 
-def _word_in(node: ast.expr) -> str:
+def word_in(node: ast.expr) -> str:
     """``action`` for ``plan.action``, ``plan["action"]`` and ``action``; "" for anything longer."""
     if isinstance(node, ast.Subscript):
         return node.slice.value if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str) else ""
     return name_of(node)
 
 
-def open_places(finder: Finder) -> list[Place]:
-    """One place per file, its first."""
+def open_places(finder: Finder, explained: set[int]) -> list[Place]:
+    """One place per file, its first. ``explained``: functions that a path went through."""
     found: dict[str, Place] = {}
     for unit, line in finder.open:
+        if id(unit) in explained:
+            continue
         if unit.path not in found or line < found[unit.path].line:
             found[unit.path] = Place(unit.path, line)
     return list(found.values())

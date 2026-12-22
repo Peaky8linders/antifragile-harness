@@ -36,6 +36,8 @@ _WRAPS = frozenset({"compile", "with_config", "bind", "with_retry", "with_fallba
 _RUNNERS = frozenset({"Runner", "InMemoryRunner"})  # google.adk: `Runner(agent=root_agent)`
 # LangGraph's own tool loop: a compiled graph with a node that runs the tools the model named.
 _TOOL_GRAPH_RE = re.compile(r"\b(?:ToolNode|bind_tools)\s*\(")
+_PROPERTIES = frozenset({"property", "cached_property"})
+_SUBCLASS_RE = re.compile(r"^[ \t]*class[ \t]+(\w{1,80})[ \t]*\(([^)\n]{1,200})\)", re.MULTILINE)
 _DEFINED_RE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(\w{1,80})", re.MULTILINE)
 _REGISTERS_RE = re.compile(
     r"\b(\w{1,60})\s*\.\s*(?:tool\b|tool_plain\b|toolset\b|add_\w{0,30}tools?\b|register\w{0,40}\s*\(|tools\s*(?:\.\s*(?:append|extend)|\+?=)|handoffs\s*\+?=)"
@@ -128,6 +130,8 @@ class _File:
         self.by_name: dict[str, list[Unit]] = {}
         self.imports: dict[str, tuple[str, str]] = {}
         self.bindings: dict[str, list[ast.expr]] = {}
+        self.top: dict[str, list[ast.expr]] = {}  # the same for names of the file itself and attributes, not for locals
+        self.calls: dict[str, list[tuple[Unit, ast.Call]]] = {}  # by the last part of what is called
         self.annotations: dict[str, list[ast.expr]] = {}
         self.classes: dict[str, list[ast.expr]] = {}  # name → bases
         self.readable = tree is not None
@@ -146,10 +150,12 @@ class _File:
             unit = Unit(path, name, owner, nodes, [n for n in nodes if isinstance(n, ast.Call)], owners.get(id(owner), ""))
             self.units.append(unit)
             self.by_name.setdefault(name, []).append(unit)
+            for call in unit.calls:
+                self.calls.setdefault(last_of(_callee(call.func)), []).append((unit, call))
             for node in nodes:
-                self._read(node, folder)
+                self._read(node, folder, not name)
 
-    def _read(self, node: ast.AST, folder: list[str]) -> None:
+    def _read(self, node: ast.AST, folder: list[str], top: bool) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 self.imports[alias.asname or alias.name.split(".")[0]] = (alias.name if alias.asname else alias.name.split(".")[0], "")
@@ -163,6 +169,8 @@ class _File:
             for target, value in bound_in(node):
                 if name_of(target):
                     self.bindings.setdefault(name_of(target), []).append(value)
+                    if top or isinstance(target, ast.Attribute):
+                        self.top.setdefault(name_of(target), []).append(value)
             if isinstance(node, ast.AnnAssign) and name_of(node.target):
                 self.annotations.setdefault(name_of(node.target), []).append(node.annotation)
 
@@ -178,8 +186,11 @@ class Project:
         self._defined: dict[str, list[str]] | None = None
         self._targets: dict[int, Unit | None] = {}
         self._types: dict[tuple[str, str], tuple[str, str] | None] = {}
-        self._made: dict[tuple[str, str], Made | None] = {}
-        self._made_in: dict[int, Made | None] = {}
+        self._made: dict[tuple[str, str], list[Made]] = {}
+        self._made_in: dict[int, list[Made]] = {}
+        self._subclasses: dict[str, list[tuple[str, str]]] | None = None
+        self.handovers: dict[str, dict[int, int]] = {}  # file → agent → line where it is told whom to hand over to
+        self.kinds: dict[int, str] = {}  # call → what it makes, by the library's own name; "" when it makes no agent
         self._callers: dict[str, dict[int, list[tuple[Unit, ast.Call]]]] = {}
         self._graphs: dict[str, bool] = {}
         self._registers: dict[str, list[str]] | None = None
@@ -250,10 +261,21 @@ class Project:
         if module and isinstance(base, ast.Name):
             home = (self.file_of(f"{module}.{original}") if original else "") or ("" if original else self.file_of(module))
             return self.unit(home, func.attr) if home else None
-        return self._only_one_named(func.attr) if not module else None
+        return self._only_one_named(func.attr, name) if not module and self._is_unknown(path, base, near) else None
 
-    def _only_one_named(self, name: str) -> Unit | None:
-        """``self.service.answer(q)`` with an unknown service: the one function called ``answer`` in the project, if there is one."""
+    def _is_unknown(self, path: str, base: ast.expr, near: Unit | None) -> bool:
+        """Whether nothing says what an object is. ``title: str`` and ``pool = Pool()`` say it, ``self.service = service`` does not."""
+        if not isinstance(base, (ast.Name, ast.Attribute)):
+            return False
+        name = name_of(base)
+        if isinstance(base, ast.Name) and near and any(p.arg == name for p in near.params):
+            return all(p.annotation is None for p in near.params if p.arg == name)
+        if self.file(path).annotations.get(name):
+            return False
+        return all(isinstance(value, ast.Name) and value.id not in self.file(path).annotations for value in self.bindings(path).get(name, []))
+
+    def _only_one_named(self, name: str, receiver: str) -> Unit | None:
+        """``self.service.answer(q)`` with an unknown service: the one method ``answer`` of the project, when its class sounds like a service."""
         if name in _COMMON_NAMES or len(name) < 5:
             return None
         if self._defined is None:
@@ -263,7 +285,10 @@ class Project:
                     self._defined.setdefault(match.group(1), []).append(path)
         paths = self._defined.get(name, [])
         found = self.unit(paths[0], name) if len(paths) == 1 else None
-        return found if found and found.owner else None
+        if found is None or not found.owner:
+            return None
+        words = [w.lower() for w in re.findall(r"[A-Z][a-z]+|[a-z]{3,}", found.owner)]
+        return found if any(len(w) > 2 and w in receiver.lower() for w in words) else None
 
     def target(self, unit: Unit, call: ast.Call) -> Unit | None:
         """The project function that a call written in ``unit`` reaches."""
@@ -277,16 +302,19 @@ class Project:
             return []
         if unit.name not in self._callers:
             by_target: dict[int, list[tuple[Unit, ast.Call]]] = {}
+            seen: set[tuple[int, int]] = set()
             for path, content in self.sources.items():
-                for other in self.units(path) if unit.name in content else ():
-                    seen: set[int] = set()
-                    for call in other.calls:
-                        target = self.target(other, call) if last_of(_callee(call.func)) == unit.name else None
-                        if target is not None and target is not other and id(target) not in seen:
-                            seen.add(id(target))
-                            by_target.setdefault(id(target), []).append((other, call))
+                for other, call in self.file(path).calls.get(unit.name, []) if unit.name in content else ():
+                    target = self.target(other, call)
+                    if target is not None and target is not other and (id(other), id(target)) not in seen:
+                        seen.add((id(other), id(target)))
+                        by_target.setdefault(id(target), []).append((other, call))
             self._callers[unit.name] = by_target
-        return self._callers[unit.name].get(id(unit), [])
+        found = list(self._callers[unit.name].get(id(unit), []))
+        for path, base in self._bases(unit.path, unit.owner) if unit.owner else ():  # called through the class it is based on
+            above = next((u for u in self.file(path).by_name.get(unit.name, []) if u.owner == base), None)
+            found += self._callers[unit.name].get(id(above), []) if above else []
+        return found
 
     def adds_tools_to(self, name: str) -> list[str]:
         """Files with ``@name.tool`` or ``name.tools.append(...)``."""
@@ -309,6 +337,46 @@ class Project:
         home = self.file_of(module) if original else ""
         return self._class(home, original, depth + 1) if home and home != path else None
 
+    def _bases(self, path: str, owner: str, depth: int = 0) -> list[tuple[str, str]]:
+        """The project's classes that a class is based on."""
+        direct = [home for base in self.file(path).classes.get(owner, [])[:4] if (home := self._class(path, name_of(base)))]
+        return [*direct, *(above for home in direct for above in (self._bases(*home, depth + 1) if depth < 3 else []))]
+
+    def _built_on(self, path: str, owner: str) -> list[tuple[str, str]]:
+        """The project's classes that are based on a class."""
+        if self._subclasses is None:
+            self._subclasses = {}
+            for file, content in self.sources.items():
+                for match in _SUBCLASS_RE.finditer(content):
+                    for base in match.group(2).split(","):
+                        self._subclasses.setdefault(base.strip().split(".")[-1], []).append((file, match.group(1)))
+        return [(file, name) for file, name in self._subclasses.get(owner, [])[:20] if (path, owner) in self._bases(file, name)]
+
+    def dependency(self, unit: Unit, param: ast.arg) -> Unit | None:
+        """``get_bot`` for ``bot = Depends(get_bot)`` and ``bot: Annotated[Bot, Depends(get_bot)]``, also behind an alias."""
+        arguments = getattr(unit.node, "args", None)
+        defaults = getattr(arguments, "defaults", [])
+        named = [*getattr(arguments, "posonlyargs", []), *getattr(arguments, "args", [])]
+        default = dict(zip([p.arg for p in reversed(named)], reversed(defaults), strict=False)).get(param.arg)
+        keyword = dict(zip([p.arg for p in getattr(arguments, "kwonlyargs", [])], getattr(arguments, "kw_defaults", []), strict=False)).get(param.arg)
+        for path, given in [(unit.path, default), (unit.path, keyword), *self._written_out(unit.path, param.annotation)]:
+            for node in walk(given) if given is not None else ():
+                if isinstance(node, ast.Call) and last_of(_callee(node.func)) in ("Depends", "Security") and node.args:
+                    return self.resolve(path, node.args[0])
+        return None
+
+    def _written_out(self, path: str, annotation: ast.expr | None) -> list[tuple[str, ast.expr]]:
+        """An annotation, and what it stands for when it is an alias: ``BotDep = Annotated[Bot, Depends(get_bot)]``."""
+        if annotation is None:
+            return []
+        out = [(path, annotation)]
+        name = name_of(annotation)
+        module, original = self.imports(path).get(name, ("", ""))
+        home = self.file_of(module) if original else ""
+        out += [(path, value) for value in self.file(path).top.get(name, [])[:2] if name]
+        out += [(home, value) for value in self.file(home).top.get(original, [])[:2]] if home else []
+        return out
+
     def _type_of(self, path: str, name: str, depth: int = 0) -> tuple[str, str] | None:
         """The project class a variable holds: ``bot = Bot()``, ``bot: Bot``, ``from app.deps import bot``."""
         if (path, name) in self._types:
@@ -316,7 +384,7 @@ class Project:
         if not name or depth > _MAX_DEPTH:
             return None
         self._types[path, name] = None  # a cycle has no answer
-        found = next((c for a in self.file(path).annotations.get(name, [])[:6] if (c := self._annotated(path, a))), None)
+        found = next((c for a in self.file(path).annotations.get(name, [])[:6] if (c := self.annotated(path, a))), None)
         for value in self.bindings(path).get(name, [])[:4] if found is None else ():
             found = found or self._type_of_value(path, value, depth + 1)
         module, original = self.imports(path).get(name, ("", ""))
@@ -326,13 +394,14 @@ class Project:
         self._types[path, name] = found
         return found
 
-    def _annotated(self, path: str, annotation: ast.expr) -> tuple[str, str] | None:
+    def annotated(self, path: str, annotation: ast.expr) -> tuple[str, str] | None:
         """The project class in ``Bot``, ``Bot | None``, ``Annotated[Bot, Depends(...)]`` or ``"Bot"``."""
-        for node in walk(annotation):
-            name = node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else name_of(node)
-            found = self._class(path, name) if name.isidentifier() else None
-            if found:
-                return found
+        for home, written in self._written_out(path, annotation):
+            for node in walk(written):
+                name = node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else name_of(node)
+                found = self._class(home, name) if name.isidentifier() else None
+                if found:
+                    return found
         return None
 
     def _type_of_value(self, path: str, value: ast.expr, depth: int, near: Unit | None = None) -> tuple[str, str] | None:
@@ -342,83 +411,181 @@ class Project:
             value = value.value
         if isinstance(value, (ast.Name, ast.Attribute)):
             own = next((p for p in near.params if p.arg == value.id), None) if near and isinstance(value, ast.Name) else None
-            if own is not None and own.annotation is not None:
-                return self._annotated(path, own.annotation)
-            return self._type_of(path, name_of(value), depth)
+            if own is not None and near is not None:
+                given = self.annotated(path, own.annotation) if own.annotation is not None else None
+                provider = self.dependency(near, own) if given is None else None
+                if given or provider or own.annotation is not None:
+                    return given or (self._type_returned(provider, depth + 1) if provider else None)
+            found = self._type_of(path, name_of(value), depth)
+            if found is None and isinstance(value, ast.Attribute):  # `container.bot`: the class says what `bot` is
+                holder = self._type_of_value(path, value.value, depth + 1, near)
+                found = self._type_of(holder[0], value.attr, depth + 1) if holder else None
+            return found
         if not isinstance(value, ast.Call):
             return None
         made = self._class(path, _callee(value.func).split(".")[-1]) if name_of(value.func)[:1].isupper() else None
         if made:
             return made
-        if last_of(_callee(value.func)) == "Depends" and value.args:  # `bot = Depends(get_bot)`
-            maker = self.resolve(path, value.args[0])
-        else:
-            maker = self.resolve(path, value.func) if isinstance(value.func, ast.Name) else None
-        if maker is None or not maker.name:
-            return None
-        returns = getattr(maker.node, "returns", None)
-        found = self._annotated(maker.path, returns) if returns is not None else None
-        for node in maker.nodes if found is None else ():
+        maker = self.resolve(path, value.func) if isinstance(value.func, ast.Name) else None
+        return self._type_returned(maker, depth + 1) if maker is not None and maker.name else None
+
+    def _type_returned(self, unit: Unit, depth: int) -> tuple[str, str] | None:
+        """The project class a function returns."""
+        returns = getattr(unit.node, "returns", None)
+        found = self.annotated(unit.path, returns) if returns is not None else None
+        for node in unit.nodes if found is None and depth <= _MAX_DEPTH else ():
             if isinstance(node, ast.Return) and node.value is not None:
-                found = found or self._type_of_value(maker.path, node.value, depth + 1)
+                found = found or self._type_of_value(unit.path, node.value, depth + 1)
         return found
 
     # ── Agents ──
 
-    def from_agent_library(self, path: str, name: str, depth: int = 0) -> bool:
-        """Whether ``name`` is imported from an agent library, or is a class built on one of its agents."""
-        root = name.split(".")[0]
-        own = self._class(path, root)
-        if own:
-            bases = self.file(own[0]).classes[own[1]]
-            return depth < 3 and any(
-                (last_of(_callee(b)) in _MAKERS or last_of(_callee(b)).endswith("Agent")) and self.from_agent_library(own[0], _callee(b), depth + 1)
-                for b in bases[:6]
-            )
-        module, original = self.imports(path).get(root, self.imports(path).get("*", ("", "")))
-        if not AGENT_LIBRARY_RE.match(module):
-            return False
+    def origin(self, path: str, name: str, depth: int = 0) -> tuple[str, str]:
+        """``("agents", "Agent")`` for a name from a library, also behind an alias or the project's own re-export.
+
+        ``("", "")`` when the project defines it itself, or nothing says where it is from.
+        """
+        root, _, rest = name.partition(".")
+        file = self.file(path)
+        module, original = file.imports.get(root, ("", ""))
+        if not module and "*" in file.imports and root not in file.classes and root not in file.by_name and root not in file.bindings:
+            module, original = file.imports["*"][0], root
+        if not module:
+            return "", ""
+        if not original:  # `import agents as sdk`: `sdk.Agent`
+            return module, rest
+        full = f"{original}.{rest}" if rest else original
+        inner = self.file_of(f"{module}.{original}")
+        if inner and rest and inner != path and depth < 5:  # `from app import llm`: `llm.Agent`
+            return self.origin(inner, rest, depth + 1)
         home = self.file_of(module)
-        if not home or home == path:
-            return True
-        defined = self.file(home)  # the project has an `agents` module of its own: does it define this?
-        return original not in defined.classes and original not in defined.by_name and original not in defined.bindings
+        if home and home != path and depth < 5:
+            there = self.file(home)
+            if original in there.classes or original in there.by_name or original in there.bindings:
+                return "", ""
+            if original in there.imports or "*" in there.imports:
+                return self.origin(home, full, depth + 1)
+        return module, full  # a library; the project may have a module of the same name that does not define this
+
+    def kind_of(self, path: str, call: ast.Call) -> str:
+        """What a call makes, by the library's own name: ``create_react_agent`` for ``make(...)``; "" when it is no agent."""
+        if id(call) not in self.kinds:
+            name = called(call)
+            own = self._class(path, last_of(name)) if last_of(name)[:1].isupper() else None
+            if own:
+                self.kinds[id(call)] = own[1] if self._is_agent_class(*own) else ""
+            else:
+                module, original = self.origin(path, name) if name else ("", "")
+                last = last_of(original)
+                known = last in _MAKERS or bool(_CREATES_RE.fullmatch(last))
+                self.kinds[id(call)] = last if known and AGENT_LIBRARY_RE.match(module) else ""
+        return self.kinds[id(call)]
+
+    def _is_agent_class(self, path: str, name: str, depth: int = 0) -> bool:
+        """A class of the project that is built on an agent of a library."""
+        for base in self.file(path).classes.get(name, [])[:6]:
+            above = self._class(path, name_of(base))
+            if above and above != (path, name):
+                if depth < 3 and self._is_agent_class(*above, depth + 1):
+                    return True
+                continue
+            module, original = self.origin(path, _callee(base))
+            if AGENT_LIBRARY_RE.match(module) and (last_of(original) in _MAKERS or last_of(original).endswith("Agent")):
+                return True
+        return False
 
     def makes_agent(self, path: str, call: ast.Call) -> bool:
-        name = called(call)
-        last = last_of(name)
-        if not (last in _MAKERS or _CREATES_RE.fullmatch(last) or (last[:1].isupper() and self._class(path, last))):
-            return False
-        return self.from_agent_library(path, name)
+        return bool(self.kind_of(path, call))
 
-    def maker(self, path: str, node: ast.AST | None, near: Unit | None = None, depth: int = 0) -> Made | None:
-        """The call that made this agent, and its file: ``writer`` leads to ``Agent(name="writer")``."""
+    def maker(self, path: str, node: ast.AST | None, near: Unit | None = None) -> Made | None:
+        return next(iter(self.makers(path, node, near)), None)
+
+    def makers(self, path: str, node: ast.AST | None, near: Unit | None = None, depth: int = 0) -> list[Made]:
+        """The calls that made this agent, with their files. ``power if admin else safe`` has two."""
         if node is None or depth > _MAX_DEPTH:
-            return None
+            return []
         if isinstance(node, ast.Await):
             node = node.value
         if isinstance(node, (ast.BoolOp, ast.IfExp)):
-            parts = node.values if isinstance(node, ast.BoolOp) else [node.body, node.orelse]
-            return next((m for part in parts[:4] if (m := self.maker(path, part, near, depth + 1))), None)
+            return self._all(path, node.values if isinstance(node, ast.BoolOp) else [node.body, node.orelse], near, depth)
         if isinstance(node, ast.Call):
-            return self._maker_of_call(path, node, near, depth)
+            return self._makers_of_call(path, node, near, depth)
+        if isinstance(node, ast.Subscript):  # `AGENTS[kind]`
+            key = node.slice.value if isinstance(node.slice, ast.Constant) else None
+            for table in self.bindings(path).get(name_of(node.value), [])[:2]:
+                if isinstance(table, ast.Dict):
+                    chosen = [v for k, v in zip(table.keys, table.values, strict=True) if key is None or (isinstance(k, ast.Constant) and k.value == key)]
+                    return self._all(path, chosen, None, depth)
+            return []
         name = name_of(node)
         if not name:
-            return None
-        if near is not None:  # a local variable hides one of the same name elsewhere in the file
-            local = self._local(near).get(name)
-            if local:
-                return next((m for value in local[:4] if (m := self.maker(path, value, None, depth + 1))), None)
-        if (path, name) in self._made:
-            return self._made[path, name]
-        self._made[path, name] = None  # a cycle has no answer
-        module, original = self.imports(path).get(name, ("", ""))
-        home = self.file_of(module) if original else ""
-        found = next((m for value in self.bindings(path).get(name, [])[:4] if (m := self.maker(path, value, None, depth + 1))), None)
-        if found is None and home and home != path:
-            found = self.maker(home, ast.Name(id=original), None, depth + 1)
-        self._made[path, name] = found
-        return found
+            return []
+        if near is not None:
+            param = next((p for p in near.params if p.arg == name), None) if isinstance(node, ast.Name) else None
+            provider = self.dependency(near, param) if param else None
+            if provider:
+                return self._returned(provider, depth)
+            local = self._local(near).get(name) if isinstance(node, ast.Name) else None
+            if local:  # a local variable hides one of the same name elsewhere in the file
+                return self._all(path, local, near if depth < 2 else None, depth)
+        if isinstance(node, ast.Attribute):
+            inside = self._makers_inside(path, node, near, depth)
+            if inside:
+                return inside
+        if (path, name) not in self._made:
+            self._made[path, name] = []  # a cycle has no answer
+            file = self.file(path)
+            found = self._all(path, file.top.get(name) or file.bindings.get(name, []), None, depth)
+            module, original = file.imports.get(name, ("", ""))
+            home = self.file_of(module) if original else ""
+            if not found and home and home != path:
+                found = self.makers(home, ast.Name(id=original), None, depth + 1)
+            self._made[path, name] = found
+        return self._made[path, name]
+
+    def _all(self, path: str, values: list[ast.expr], near: Unit | None, depth: int) -> list[Made]:
+        found = {id(m[0]): m for value in values[:6] for m in self.makers(path, value, near, depth + 1)}
+        return list(found.values())[:6]
+
+    def _makers_inside(self, path: str, node: ast.Attribute, near: Unit | None, depth: int) -> list[Made]:
+        """``self.agent`` when it is a property, ``container.bot`` for ``container = Container(bot=Agent(...))``."""
+        base = node.value
+        if name_of(base) in ("self", "cls"):
+            unit = self._method(path, near.owner, node.attr) if near else self.unit(path, node.attr)
+            return self._returned(unit, depth) if unit and any(last_of(_callee(d)) in _PROPERTIES for d in unit.decorators) else []
+        for value in self.bindings(path).get(name_of(base), [])[:3] if name_of(base) else ():
+            given = keyword_of(value, node.attr) if isinstance(value, ast.Call) else None
+            if given is not None:
+                return self.makers(path, given, None, depth + 1)
+        holder = self._type_of_value(path, base, 0, near)
+        return self.makers(holder[0], ast.Name(id=node.attr), None, depth + 1) if holder and holder[0] != path else []
+
+    def _makers_of_call(self, path: str, call: ast.Call, near: Unit | None, depth: int) -> list[Made]:
+        if self.makes_agent(path, call):
+            return [(call, path)]
+        last = last_of(_callee(call.func))
+        if last in _RUNNERS and AGENT_LIBRARY_RE.match(self.origin(path, _callee(call.func))[0]):
+            return self.makers(path, keyword_of(call, "agent"), near, depth + 1)
+        if last in _WRAPS and isinstance(call.func, ast.Attribute):
+            inner = self.makers(path, call.func.value, near, depth + 1)
+            if not inner and last == "compile" and self._is_tool_graph(path):
+                self.kinds[id(call)] = "compile"
+                return [(call, path)]
+            return inner
+        factory = self.resolve(path, call.func, near.owner if near else "", near)
+        return self._returned(factory, depth) if factory is not None and factory.name else []
+
+    def _returned(self, unit: Unit, depth: int) -> list[Made]:
+        """The agents a function returns: ``agent = build_agent(config)``. An abstract method asks the classes that fill it in."""
+        if id(unit) not in self._made_in:
+            self._made_in[id(unit)] = []
+            values = [n.value for n in unit.nodes if isinstance(n, (ast.Return, ast.Yield)) and n.value is not None]
+            found = self._all(unit.path, values, unit, depth)
+            for path, name in self._built_on(unit.path, unit.owner) if not found and unit.owner else ():
+                filled = next((u for u in self.file(path).by_name.get(unit.name, []) if u.owner == name), None)
+                found += self._returned(filled, depth + 1) if filled else []
+            self._made_in[id(unit)] = found[:6]
+        return self._made_in[id(unit)]
 
     def _local(self, unit: Unit) -> dict[str, list[ast.expr]]:
         """What the function itself binds each name to."""
@@ -426,28 +593,10 @@ class Project:
             found: dict[str, list[ast.expr]] = {}
             for node in unit.nodes if unit.name else ():
                 for target, value in bound_in(node) if isinstance(node, (ast.Assign, ast.AnnAssign, ast.withitem)) else ():
-                    found.setdefault(name_of(target), []).append(value)
+                    if isinstance(target, ast.Name):
+                        found.setdefault(target.id, []).append(value)
             self._locals[id(unit)] = found
         return self._locals[id(unit)]
-
-    def _maker_of_call(self, path: str, call: ast.Call, near: Unit | None, depth: int) -> Made | None:
-        if self.makes_agent(path, call):
-            return call, path
-        last = last_of(_callee(call.func))
-        if last in _RUNNERS and self.from_agent_library(path, _callee(call.func)):
-            return self.maker(path, keyword_of(call, "agent"), near, depth + 1)
-        if last in _WRAPS and isinstance(call.func, ast.Attribute):
-            inner = self.maker(path, call.func.value, near, depth + 1)
-            return inner or ((call, path) if last == "compile" and self._is_tool_graph(path) else None)
-        factory = self.resolve(path, call.func, near.owner if near else "", near)
-        if factory is None or not factory.name:
-            return None
-        if id(factory) not in self._made_in:  # `agent = build_agent(config)`
-            self._made_in[id(factory)] = None
-            self._made_in[id(factory)] = next(
-                (m for n in factory.nodes if isinstance(n, ast.Return) and n.value and (m := self.maker(factory.path, n.value, factory, depth + 1))), None
-            )
-        return self._made_in[id(factory)]
 
     def _is_tool_graph(self, path: str) -> bool:
         if path not in self._graphs:
@@ -471,7 +620,7 @@ _LISTS_REQUESTS = frozenset({"tool_calls", "function_calls"})
 _ARGUMENTS = frozenset({"input", "arguments", "args"})
 # Calls that take a tool request without starting anything.
 _ONLY_KEEPS_RE = re.compile(
-    r"append|extend|print|str|repr|len|isinstance|getattr|hasattr|dumps|loads|dict|list|yield|\w*(?:log|audit|track|record|trace|emit|notify|render|format|display|debug|info)\w*",
+    r"append|extend|print|str|repr|len|isinstance|getattr|hasattr|dumps|loads|dict|list|yield|\w{0,60}(?:log|audit|track|record|trace|emit|notify|render|format|display|debug|info)\w{0,60}",
     re.IGNORECASE,
 )
 
@@ -519,10 +668,12 @@ def _starts_tools(unit: Unit) -> list[ast.Call]:
 
 
 def _picks_by_name(unit: Unit) -> bool:
-    """``if call.name == "refund"``, ``match block: case ToolUse(name="refund")``, ``self.tools[call.name]``, ``getattr(handlers, call.name)``."""
+    """``if call.name == "refund": refund()``, ``match block: case ToolUse(name="refund")``, ``self.tools[call.name]``, ``getattr(handlers, call.name)``."""
     for node in unit.nodes:
-        if isinstance(node, ast.Compare) and _part(node.left) == "name" and any(isinstance(c, ast.Constant) for c in node.comparators):
-            return True
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare) and _part(node.test.left) == "name":
+            started = (last_of(_callee(n.func)) for part in node.body for n in walk(part) if isinstance(n, ast.Call))
+            if any(isinstance(c, ast.Constant) for c in node.test.comparators) and any(name and not _ONLY_KEEPS_RE.fullmatch(name) for name in started):
+                return True
         if isinstance(node, ast.MatchClass) and "name" in node.kwd_attrs:
             return True
         if isinstance(node, ast.Subscript) and _part(node.slice) == "name":

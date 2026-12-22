@@ -30,10 +30,13 @@ from scanner.analyzers._js_flow import (
 
 TYPES = r"(?:<[^<>(){};]{0,80}>\s*)?"
 _NAME_RE = re.compile(r"(?<![\w$.])(?:this\s*\.\s*)?([A-Za-z_$][\w$]{0,60})")
-_ONE_NAME_RE = re.compile(r"\s*(?:this\s*\.\s*)?([A-Za-z_$][\w$]{0,60})\s*")
-_FIELD_KEY_RE = re.compile(r"\s*(?:async\s+|get\s+)?['\"]?([A-Za-z_$][\w$-]{0,80})['\"]?\s*(\?\s*:|:|\(|$|=)")
+_SPACE_RE = re.compile(r"\s*")
+_ONE_NAME_RE = re.compile(r"(?:this\s{0,20}\.\s{0,20})?([A-Za-z_$][\w$]{0,60})")
+_CALLED_RE = re.compile(rf"(?<![\w$])([A-Za-z_$][\w$]{{0,60}})\s{{0,20}}{TYPES}(\()")
+_FIELD_KEY_RE = re.compile(r"(?:async\s{1,20}|get\s{1,20})?['\"]?([A-Za-z_$][\w$-]{0,80})['\"]?\s*(\?\s{0,20}:|:|\(|$|=)")
 
-_IMPORT_RE = re.compile(r"\bimport\s+([^;'\"]{1,1000}?)\s*\bfrom\s*['\"]([^'\"\n]{1,200})['\"]")
+_FROM_RE = re.compile(r"\bfrom\s{0,20}['\"]([^'\"\n]{1,200})['\"]")
+_MAX_CLAUSE = 2_000
 _REQUIRE_RE = re.compile(
     r"\b(?:const|let|var)\s+(\{[^{}]{0,500}\}|[A-Za-z_$][\w$]{0,60})\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*['\"]([^'\"\n]{1,200})['\"]"
 )
@@ -41,11 +44,15 @@ _REEXPORT_RE = re.compile(r"\bexport\s*(\{[^{}]{0,1000}\}|\*)\s*from\s*['\"]([^'
 _DEFAULT_RE = re.compile(r"\bexport\s+default\s+(?:async\s+)?")
 _ALIAS_RE = re.compile(r"^(?:@/|~/|\$lib/|src/)")
 
+_SCOPED_RE = re.compile(r"(@[\w.-]{1,60}/[\w.-]{1,60})")
+_INJECTED = r"@Inject\(\s*['\"`]?([\w.-]{1,60})['\"`]?\s*\)\s*(?:(?:private|public|protected|readonly)\s+){0,3}"
+
 _FILE_ROUTE_RE = re.compile(r"(?:^|/)(?:app|routes)/((?:[^/]+/)*)(?:route|\+server)\.[cm]?[jt]sx?$")
 _PAGE_ROUTE_RE = re.compile(r"(?:^|/)pages/(api/.+?)(?:/index)?\.[cm]?[jt]sx?$")
 _VERBS = "GET|POST|PUT|PATCH|DELETE"
 _WRAPPED_ROUTE_RE = re.compile(rf"\bexport\s+const\s+({_VERBS})\s*(?::[^=\n]{{1,80}})?=\s*[\w$.]{{1,60}}\s*(\()")
 _ROUTED_RE = re.compile(r"(?<![\w$])[\w$]{1,40}\s*\.\s*(get|post|put|patch|delete|all)\s*(\()\s*['\"`](/[^'\"`\s]{0,120})['\"`]\s*,")
+_ROUTE_OBJECT_RE = re.compile(r"\.\s*route\s*\(\s*(\{)")
 _EVENT_RE = re.compile(
     r"(?:\b(?:app|bot|slack|slackApp)\s*\.\s*(?:message|event|command|hears|action)"
     r"|\b[\w$]{1,40}\s*\.\s*on\s*\(\s*['\"](?:message\w{0,20}|text|chat\w{0,20}|app_mention|interactionCreate)['\"]\s*,|\.\s*(?:mutation|query|subscription))\s*(\(?)"
@@ -56,8 +63,8 @@ _NEST_RE = re.compile(
     r"(?:(?:public|private|protected|async)\s+){0,3}[A-Za-z_$][\w$]{0,60}\s*(\()"
 )
 _CONTROLLER_RE = re.compile(r"@Controller\(\s*(?:['\"`]([^'\"`\n]{0,100})['\"`])?")
-_WRAPPED_RE = re.compile(r"\s*[\w$.]{1,60}\s*\(\s*")
-_FUNCTION_START_RE = re.compile(r"\s*(?:async\b\s*)?(?:function\b[^(]{0,60})?")
+_WRAPPED_RE = re.compile(r"[\w$.]{1,60}\s{0,40}\(\s*")
+_FUNCTION_START_RE = re.compile(r"(?:async\b\s*)?(?:function\b[^(]{0,60})?")
 _SERVER_ACTIONS_RE = re.compile(r"\A\s*['\"]use server['\"]")
 _ADDRESS_RE = re.compile(r"/[\w/{}\[\]:.*\-]{0,100}", re.ASCII)
 _MAX_WORDS = 2_000  # read in one piece of code: more than a long function has
@@ -121,9 +128,19 @@ class SourceFile:
         )
         self.imports: dict[str, tuple[str, str]] = {}
         self.stars: list[str] = []
-        for pattern in (_IMPORT_RE, _REQUIRE_RE, _REEXPORT_RE):
+        for match in _FROM_RE.finditer(self.text):
+            start = self.text.rfind("import", max(0, match.start() - _MAX_CLAUSE), match.start())
+            clause = self.text[start + 6:match.start()] if start >= 0 else ";"
+            if not re.search(r"[;'\"]", clause):
+                self._read_import(" ".join(clause.split()), match.group(1))
+        for pattern in (_REQUIRE_RE, _REEXPORT_RE):
             for match in pattern.finditer(self.text):
                 self._read_import(match.group(1), match.group(2))
+        self.calls: dict[str, list[int]] = {}  # name → where it is called
+        defined = {function.params_span[0] for function in self.file.functions}
+        for match in _CALLED_RE.finditer(self.code):
+            if match.start(2) not in defined:  # `ask(dto) {` defines it
+                self.calls.setdefault(match.group(1), []).append(match.start(2))
         self.handlers = self._read_handlers()
 
     def _read_import(self, clause: str, specifier: str) -> None:
@@ -166,6 +183,7 @@ class SourceFile:
         """``{ messages, tools: x }`` → each key with where its value is; a shorthand is its own value, ``...x`` has the key ``...``."""
         found: list[tuple[str, int, int]] = []
         for start, end in self.arguments(opener):
+            start = self.skip(start, end)
             key = _FIELD_KEY_RE.match(self.text, start, end)
             if key and key.group(2) in (":", "("):
                 found.append((key.group(1), key.end() if key.group(2) == ":" else start, end))
@@ -174,6 +192,11 @@ class SourceFile:
             elif self.code[start:end].lstrip().startswith("..."):
                 found.append(("...", start + self.code[start:end].index("...") + 3, end))
         return found
+
+    def skip(self, start: int, end: int) -> int:
+        """The first character that is no space."""
+        space = _SPACE_RE.match(self.code, start, end)
+        return space.end() if space else start
 
     def object_at(self, start: int, end: int) -> int:
         """The ``{`` an expression starts with, or -1."""
@@ -197,6 +220,13 @@ class SourceFile:
             opener = match.end() - 1 if match.group(1) else self.text.rfind("(", match.start(), match.end())
             if opener > 0:
                 self._handler_in(opener, "", found)
+        for match in _some(_ROUTE_OBJECT_RE.finditer(self.code)):  # fastify.route({ method: 'POST', url: '/ask', handler })
+            fields = {key: (start, end) for key, start, end in self.fields(match.start(1))}
+            if "handler" in fields and "url" in fields:
+                verb, address = (self.text[slice(*fields[key])].strip().strip("'\"`") if key in fields else "" for key in ("method", "url"))
+                shown = f"{verb} {address}" if verb in _VERBS.split("|") and _ADDRESS_RE.fullmatch(address) else ""
+                begin = _FUNCTION_START_RE.match(self.code, self.skip(*fields["handler"]), fields["handler"][1])
+                found.setdefault(begin.end() if begin else fields["handler"][0], shown)
         controller = _CONTROLLER_RE.search(self.text)
         for match in _some(_NEST_RE.finditer(self.text)) if controller or "@SubscribeMessage" in self.text else ():
             address = _routes(f"{controller.group(1) or ''}/{match.group(2) or ''}") if controller else ""
@@ -206,7 +236,8 @@ class SourceFile:
         return found
 
     def _handler_in(self, opener: int, shown: str, found: dict[int | str, str]) -> None:
-        for start, end in self.arguments(opener)[-3:]:
+        for first, end in self.arguments(opener)[-3:]:
+            start = self.skip(first, end)
             wrapped = _WRAPPED_RE.match(self.code, start, end)
             for at in (start, wrapped.end() if wrapped else start):
                 begin = _FUNCTION_START_RE.match(self.code, at, end)
@@ -227,6 +258,10 @@ class Project:
     """The product's JavaScript and TypeScript files; each is read only when a path leads to it."""
 
     def __init__(self, ctx: AnalyzerContext) -> None:
+        self.packages = {  # `@acme/ai` → the folder of that package in a monorepo
+            name.group(1): path.rpartition("/")[0] for path, content in product_code(ctx, ("package.json",)).items()
+            if (name := re.search(r'"name"\s*:\s*"([^"\n]{1,100})"', content[:4_000]))
+        }
         self.contents = {path: content for path, content in product_code(ctx, JS_EXTENSIONS).items() if len(content) <= _MAX_SOURCE_CHARS}
         self.known = set(self.contents)
         self._files: dict[str, SourceFile] = {}
@@ -257,6 +292,19 @@ class Project:
             return resolve_import(path, specifier, self.known) or ""
         if _ALIAS_RE.match(specifier):
             return self._endings.get(re.sub(r"\.\w{2,3}$", "", _ALIAS_RE.sub("", specifier)), "")
+        return self._package(specifier)
+
+    def _package(self, specifier: str) -> str:
+        """A package of the same repository: ``@acme/ai`` in ``packages/ai/src/index.ts``."""
+        scoped = _SCOPED_RE.match(specifier)
+        name = scoped.group(1) if scoped else specifier.partition("/")[0]
+        folder, inner = self.packages.get(name), specifier[len(name):].strip("/")
+        places = [folder] if folder else [f"{group}/{name.partition('/')[2]}" for group in ("packages", "libs")] if scoped else []
+        for place in places:
+            for ending in (f"{place}/src/{inner}", f"{place}/{inner}") if inner else (f"{place}/src", place, f"{place}/src/main", f"{place}/lib"):
+                found = self._endings.get(ending.strip("/"), "")
+                if found:
+                    return found
         return ""
 
     # ── What a name stands for ──
@@ -351,7 +399,8 @@ class Project:
                 elif depth < 4:
                     found.update(self.fields_of(inner, depth + 1))
         else:
-            name = _ONE_NAME_RE.fullmatch(source.code, span.start, span.end)
+            start = source.skip(span.start, span.end)
+            name = _ONE_NAME_RE.fullmatch(source.code, start, max(start, start + len(source.code[start:span.end].rstrip())))
             values = self.value_of(span.path, name.group(1), span.start) if name and depth < 4 else []
             for value in values[:2]:
                 found.update(self.fields_of(value, depth + 1))
@@ -360,10 +409,38 @@ class Project:
         self._fields[span] = found
         return found
 
+    def origin(self, path: str, name: str, hops: int = 0) -> tuple[str, str]:
+        """``("@openai/agents", "Agent")`` for an imported name, also behind an alias or the project's own re-export."""
+        source = self.get(path)
+        specifier, original = source.imports.get(name, ("", ""))
+        if not specifier:
+            for star in source.stars[:10] if hops else ():  # export * from '@openai/agents'
+                target = self.target(path, star)
+                found = self.origin(target, name, hops + 1) if target and hops < 5 else ("", "") if target else (star, name)
+                if found[0]:
+                    return found
+            return "", ""
+        target = self.target(path, specifier)
+        if not target:
+            return ("", "") if specifier.startswith(".") or _ALIAS_RE.match(specifier) else (specifier, original)
+        return self.origin(target, original, hops + 1) if hops < 5 and target != path else ("", "")
+
     def library_of(self, path: str, name: str) -> str:
         """The package a name is imported from, "" when it is the project's own."""
-        specifier = self.get(path).imports.get(name, ("", ""))[0]
-        return "" if specifier.startswith(".") or _ALIAS_RE.match(specifier) else specifier
+        return self.origin(path, name)[0]
+
+    def injected(self, path: str, name: str) -> list[Span]:
+        """What Nest puts into ``@Inject('AGENT') private agent: Agent``: the provider's ``useFactory`` or ``useValue``."""
+        token = re.search(rf"{_INJECTED}{re.escape(name)}\b", self.get(path).text)
+        found: list[Span] = []
+        for other, content in self.contents.items() if token else ():
+            if token and token.group(1) in content and "provide" in content:
+                source = self.get(other)
+                for match in re.finditer(rf"\bprovide\s*:\s*['\"`]?{re.escape(token.group(1))}\b", source.text):
+                    opener = source.text.rfind("{", max(0, match.start() - 400), match.start())
+                    fields = {key: Span(other, start, end) for key, start, end in source.fields(opener)} if opener >= 0 else {}
+                    found += [fields[key] for key in ("useFactory", "useValue") if key in fields]
+        return found[:3]
 
     # ── Functions and who calls them ──
 
@@ -418,16 +495,18 @@ class Project:
         if id(unit) in self._callers:
             return self._callers[id(unit)]
         name, own = unit.function.name, unit.function
-        call = re.compile(rf"(?<![\w$]){re.escape(name)}\s*{TYPES}(\()")
         found: dict[int, tuple[Unit, Span]] = {}
         for path, content in self.contents.items():
-            if name not in content or not (path == unit.path or self._imports_from(path, name, unit.path)):
+            called = [name] if name in content else []
+            if name in content or "import" in content:  # `import { run as start }`: called by another name
+                source = self.get(path) if path != unit.path and ("as " + name in content or name + " as" in content) else None
+                called += [local for local, (_spec, original) in source.imports.items() if original == name and local != name] if source else []
+            if not called or not (path == unit.path or any(self._imports_from(path, one, unit.path) for one in called)):
                 continue
             source = self.get(path)
-            for match in call.finditer(source.code):
+            for opener in (at for one in called for at in source.calls.get(one, [])):
                 if len(found) > 200:
                     break
-                opener = match.start(1)
                 if path == unit.path and (opener == own.params_span[0] or own.encloses(opener)):
                     continue  # its own definition, or a call to itself
                 caller = self.unit_at(path, opener)

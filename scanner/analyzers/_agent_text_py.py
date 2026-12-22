@@ -11,7 +11,7 @@ import ast
 import re
 from dataclasses import replace
 
-from scanner.analyzers._agent_code import bound_in, names_used, walk
+from scanner.analyzers._agent_code import bound_in, handed_on, roots_used, walk
 from scanner.analyzers._agent_common import label
 from scanner.analyzers._agent_path_model import HISTORY_RE, Parts, Text, spread, stronger, strongest
 from scanner.analyzers._agent_paths_py import Chain, Site, WaysIn, is_command_line, matched_arguments
@@ -26,34 +26,29 @@ _NOT_TEXT_RE = re.compile(
     r"\b(?:int|float|bool|UUID\w*|date|datetime|Session|AsyncSession|Depends|Security|BackgroundTasks|Response|User|Settings|Literal)\b"
 )
 _NOT_THE_MESSAGE = frozenset({"say", "ack", "ctx", "context", "db", "session", "response", "user", "current_user", "background_tasks"})
+_BY_OTHERS = r"(?:inbox|e?mails?|unread\w*|tickets?|issues?|comments?|reviews?|attachments?|pull_requests?|news|tweets?|posts?)"
 _READS_OTHERS_RE = re.compile(
-    r"(?:read|get|fetch|search|list|load|scrape|crawl|browse|open)_?(?:\w{1,30}_)?(?:inbox|e?mails?|unread\w*|tickets?|issues?|comments?|reviews?|web"
-    r"|web_?pages?|pages?|urls?|site|website|attachments?|pull_requests?|news|tweets?|posts?)",
+    rf"(?:get|list|search|find)_?(?:\w{{1,30}}_)?{_BY_OTHERS}"
+    rf"|(?:read|fetch|load|scrape|crawl|browse|open|download|visit)_?(?:\w{{1,30}}_)?(?:{_BY_OTHERS}|web|web_?pages?|pages?|urls?|site|website)",
     re.IGNORECASE,
 )
+# Where other people write: what `get_thread()` of such a module returns is their text, not the agent's memory.
+ELSEWHERE_RE = re.compile(r"zendesk|gmail|slack|intercom|freshdesk|helpscout|twilio|outlook|mail|imap|hubspot|jira|github|linear|discord|telegram", re.IGNORECASE)
+_HTTP_NAMES_RE = re.compile(r"(?:\w{1,30}_)?(?:http|client|session)", re.IGNORECASE)
 # `load_report(key)`: what comes back is what was stored, not what the caller typed.
 _LOOKUP_RE = re.compile(r"(?:get|find|load|fetch|select|query|lookup|retrieve|search|similarity_search|read|open|exists|count|delete)(?:_\w{1,60})?")
 _HTTP_MODULES = frozenset({"requests", "httpx", "aiohttp", "urllib", "urllib3", "curl_cffi", "cloudscraper"})
 _INDEX_READS = frozenset({
     "similarity_search", "similarity_search_with_score", "get_relevant_documents", "aget_relevant_documents", "as_retriever", "retrieve",
 })
-_ELSEWHERE = r"(?!\w*(?:unread|inbox|mail|slack|sms|new_|latest))"
-LOADS_HISTORY_RE = re.compile(_ELSEWHERE + r"(?:get|load|fetch|find|read|list)_(?:\w{1,30}_)?(?:messages|chat|history|conversation|thread)(?:_\w{1,30})?", re.IGNORECASE)
-STORES_HISTORY_RE = re.compile(_ELSEWHERE + r"(?:save|insert|store|append|add|upsert|persist)_(?:\w{1,30}_)?(?:messages?|chat|history|conversation|turns?)(?:_\w{1,30})?", re.IGNORECASE)
-
-
-def carried(node: ast.AST) -> list[ast.AST]:
-    """The parts of an expression whose text ends up in its value: not the key of a lookup."""
-    pending: list[ast.AST] = [node]
-    out: list[ast.AST] = []
-    while pending and len(out) < 600:
-        inner = pending.pop()
-        out.append(inner)
-        if isinstance(inner, ast.Call) and _LOOKUP_RE.fullmatch(last_of(_callee(inner.func))):
-            pending.append(inner.func)
-        else:
-            pending += ast.iter_child_nodes(inner)
-    return out
+_ELSEWHERE = r"(?!\w{0,60}(?:unread|inbox|mail|slack|sms|new_|latest))"
+_ABOUT = r"(?:_(?:by|for|from|of|to)_\w{1,30})?"
+LOADS_HISTORY_RE = re.compile(
+    _ELSEWHERE + r"(?:get|load|fetch|find|read|list)_(?:\w{1,30}_)?(?:messages|chat|history|conversation|thread)" + _ABOUT, re.IGNORECASE
+)
+STORES_HISTORY_RE = re.compile(
+    _ELSEWHERE + r"(?:save|insert|store|append|add|upsert|persist)_(?:\w{1,30}_)?(?:messages?|chat|history|conversation|turns?)" + _ABOUT, re.IGNORECASE
+)
 
 
 class TextFlow:
@@ -64,8 +59,32 @@ class TextFlow:
         self._parts: dict[int, Parts] = {}
         self._steps: dict[int, list[tuple[set[str], Parts]]] = {}
         self._clients: dict[tuple[str, str], bool] = {}
-        self.runs: dict[int, str] = {}  # call → the agent it runs
-        self.run_by: dict[int, str] = {}  # function → the one agent it runs
+        self._runs: dict[int, str] = {}  # call → the agents it can run, as `a,b`
+        self._run_by: dict[int, str] = {}  # function → the same, when it has one such call
+
+    # ── Whose answer goes to whom ──
+
+    def know(self, sites: list[Site]) -> None:
+        """Remembers which call runs which agent; one call can run either of two."""
+        found: dict[int, set[str]] = {}
+        for site in sites:
+            found.setdefault(id(site.call), set()).add(site.agent)
+        self._runs = {call: ",".join(sorted(who)) for call, who in found.items()}
+        by_unit: dict[int, set[str]] = {}
+        for site in sites:
+            by_unit.setdefault(id(site.unit), set()).add(self._runs[id(site.call)])
+        self._run_by = {unit: next(iter(who)) for unit, who in by_unit.items() if len(who) == 1}
+
+    def agents_of(self, unit: Unit, call: ast.Call) -> str:
+        """Which agents a call can run, "" for none; also through a function that runs one."""
+        return self._runs.get(id(call), "") or self._run_by.get(id(self.project.target(unit, call)), "")
+
+    def handed_on(self, unit: Unit) -> list[tuple[ast.Call, str, str]]:
+        """``(run, giver, receiver)`` for each agent that a function gives the answer of another one."""
+        if "handed on" not in unit.seen:
+            unit.seen["handed on"] = handed_on(unit.nodes, [(call, who) for call in unit.calls if (who := self.agents_of(unit, call))])
+        found: list[tuple[ast.Call, str, str]] = unit.seen["handed on"]
+        return found
 
     # ── Where text comes from ──
 
@@ -86,6 +105,9 @@ class TextFlow:
         if last in _INDEX_READS or (last in ("invoke", "ainvoke") and "retriev" in receiver.lower()):
             return Text("S", *here, "a search over documents")
         if LOADS_HISTORY_RE.fullmatch(last):
+            module = self.project.imports(unit.path).get(name.split(".")[0], ("", ""))[0]
+            if ELSEWHERE_RE.search(f"{module} {receiver}"):
+                return Text("I", *here, f"what `{label(last, 'a function')}()` reads")
             return Text("H", *here, "the earlier conversation", loaded=here)
         return None
 
@@ -96,7 +118,10 @@ class TextFlow:
             return False
         if last == "urlopen":
             return True
-        return bool(receiver) and (self._is_client(unit.path, receiver.split(".")[-1]) or any(URL_WORD_RE.fullmatch(n) for n in names_used(address)))
+        owner = receiver.split(".")[-1]
+        if self._is_client(unit.path, owner):
+            return True  # otherwise a dict or a database can have a `get` too
+        return bool(_HTTP_NAMES_RE.fullmatch(owner)) and any(URL_WORD_RE.search(n) for n in roots_used(address))
 
     def _is_client(self, path: str, name: str) -> bool:
         """``httpx``, or ``client`` when ``client = httpx.Client()``. A database session has a ``get`` too."""
@@ -129,7 +154,7 @@ class TextFlow:
         if id(node) in self._parts:
             return self._parts[id(node)]
         found = Parts()
-        for inner in carried(node):
+        for inner in self._carried(node, unit):
             if isinstance(inner, ast.Name) and inner.id not in ("self", "cls"):
                 found.names.append((inner.id, False))
             elif isinstance(inner, ast.Call):
@@ -141,6 +166,30 @@ class TextFlow:
         found.names = list(dict.fromkeys(found.names))
         self._parts[id(node)] = found
         return found
+
+    def _carried(self, node: ast.AST, unit: Unit) -> list[ast.AST]:
+        """The parts of an expression whose text ends up in its value: not the key of a lookup, not a number."""
+        pending: list[ast.AST] = [node]
+        out: list[ast.AST] = []
+        while pending and len(out) < 600:
+            inner = pending.pop()
+            if isinstance(inner, ast.Attribute) and self._holds_no_text(inner, unit):
+                continue
+            out.append(inner)
+            if isinstance(inner, ast.Call) and _LOOKUP_RE.fullmatch(last_of(_callee(inner.func))):
+                pending.append(inner.func)
+            else:
+                pending += ast.iter_child_nodes(inner)
+        return out
+
+    def _holds_no_text(self, node: ast.Attribute, unit: Unit) -> bool:
+        """``body.order_id`` when the class of ``body`` says ``order_id: int``."""
+        param = next((p for p in unit.params if p.arg == node.value.id), None) if isinstance(node.value, ast.Name) else None
+        if param is None or param.annotation is None:
+            return False
+        kind = self.project.annotated(unit.path, param.annotation)
+        given = self.project.file(kind[0]).annotations.get(node.attr, []) if kind else []
+        return bool(given) and all(_NOT_TEXT_RE.search(ast.unparse(a) if len(list(walk(a))) < 20 else "") for a in given)
 
     @staticmethod
     def _read_member(node: ast.Attribute | ast.Subscript, unit: Unit, found: Parts) -> None:
@@ -159,7 +208,7 @@ class TextFlow:
     def spread(self, unit: Unit, known: dict[str, Text]) -> dict[str, Text]:
         """``known`` names, and every name inside ``unit`` that their text is passed on to."""
         if id(unit) not in self._steps:
-            steps = [(names_used(target), self.parts(value, unit)) for node in unit.nodes for target, value in bound_in(node)]
+            steps = [(roots_used(target), self.parts(value, unit)) for node in unit.nodes for target, value in bound_in(node)]
             self._steps[id(unit)] = [(targets, parts) for targets, parts in steps if targets and (parts.names or parts.texts)][:2_000]
         return spread(self._steps[id(unit)], known)
 

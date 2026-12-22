@@ -427,7 +427,7 @@ The worksheet does the part that code can answer. For Python, TypeScript and Jav
 - **Files for OWASP's calculator.** `--agent-risk-drafts FOLDER` writes one per path in OWASP's input format. A file that is already there is kept, so your answers are never overwritten.
 - **No agent, no rating.** If a model only writes text and nothing it says picks the next step, the worksheet says that AIVSS does not apply, and why. Something that looks like an agent but cannot be followed is always named, never passed over.
 
-**What it does not do:** find the weakness, see tools or prompts set in a dashboard, or prove that something is absent. It reads names and calls, not every flow of data. It is separate from the EU AI Act scan and changes none of its results. This project is not affiliated with OWASP.
+**What it does not do:** find the weakness, see tools or prompts set in a dashboard, or prove that something is absent. It reads names and calls, not every flow of data: an agent that a dependency container builds can show up without its route. It is separate from the EU AI Act scan and changes none of its results. This project is not affiliated with OWASP.
 
 ## Review coverage across repositories
 

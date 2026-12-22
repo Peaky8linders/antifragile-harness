@@ -2074,3 +2074,1004 @@ export async function read(q: string) {
     }
   }
 }
+
+#### import as module alias
+=== a.py
+import agents as oai
+from fastapi import FastAPI
+app = FastAPI()
+bot = oai.Agent(name="b", tools=[refund])
+@app.post("/a")
+async def a(q: str):
+    return (await oai.Runner.run(bot, q)).final_output
+
+#### agent class aliased
+=== a.py
+from pydantic_ai import Agent as PAgent
+bot = PAgent("openai:gpt-5", tools=[refund])
+def go(q):
+    return bot.run_sync(q)
+
+#### crewai aliased crew
+=== a.py
+from crewai import Agent as CrewAgent, Crew as CrewTeam, Task
+r = CrewAgent(role="r", tools=[x])
+w = CrewAgent(role="w")
+c = CrewTeam(agents=[r, w], tasks=[Task(description="t", agent=r)])
+def go(q):
+    return c.kickoff(inputs={"topic": q})
+
+#### create_react_agent aliased
+=== a.py
+from langgraph.prebuilt import create_react_agent as make
+g = make("openai:gpt-5", tools)
+def go(q):
+    return g.invoke({"messages": [("user", q)]})
+
+#### project reexports agent lib
+=== app/llm/__init__.py
+from agents import Agent, Runner, function_tool
+=== app/bot.py
+from app.llm import Agent, Runner
+bot = Agent(name="b", tools=[refund])
+async def go(q):
+    return await Runner.run(bot, q)
+
+#### star import
+=== a.py
+from agents import *
+bot = Agent(name="b", tools=[refund])
+def go(q):
+    return Runner.run_sync(bot, q)
+
+#### own package called agents defines agents with sdk
+=== agents/__init__.py
+=== agents/support.py
+from pydantic_ai import Agent
+support = Agent("openai:gpt-5", tools=[refund])
+=== api.py
+from fastapi import FastAPI
+from agents.support import support
+app = FastAPI()
+@app.post("/a")
+async def a(q: str):
+    return (await support.run(q)).output
+
+#### own agents.py with ORM Agent
+=== agents.py
+class Agent(Base):
+    name: str
+=== api.py
+from agents import Agent
+def create(d):
+    return Agent(**d)
+
+#### own agents package plus openai agents sdk (src layout)
+=== src/myapp/agents/triage.py
+from agents import Agent, Runner
+triage = Agent(name="t", tools=[refund])
+=== src/myapp/agents/__init__.py
+from .triage import triage
+=== src/myapp/api.py
+from fastapi import FastAPI
+from agents import Runner
+from myapp.agents import triage
+app = FastAPI()
+@app.post("/a")
+async def a(q: str):
+    return (await Runner.run(triage, q)).final_output
+
+#### own agents module that defines Agent class wrapping
+=== agents/__init__.py
+from .base import Agent
+=== agents/base.py
+class Agent:
+    def __init__(self, name, tools): self.name = name; self.tools = tools
+    async def run(self, q):
+        msgs = [{"role": "user", "content": q}]
+        while True:
+            r = await client.chat.completions.create(model="gpt-5", messages=msgs, tools=self.tools)
+            m = r.choices[0].message
+            if not m.tool_calls:
+                return m.content
+            for c in m.tool_calls:
+                msgs.append({"role": "tool", "tool_call_id": c.id, "content": await self.registry[c.function.name](**json.loads(c.function.arguments))})
+=== main.py
+from openai import AsyncOpenAI
+from fastapi import FastAPI
+from agents import Agent
+app = FastAPI()
+bot = Agent("b", TOOLS)
+@app.post("/a")
+async def a(q: str):
+    return await bot.run(q)
+
+#### conditional import
+=== a.py
+try:
+    from langchain.agents import create_agent
+except ImportError:
+    from langgraph.prebuilt import create_react_agent as create_agent
+g = create_agent("openai:gpt-5", tools)
+def go(q):
+    return g.invoke({"messages": q})
+
+#### import inside function
+=== a.py
+def go(q):
+    from agents import Agent, Runner
+    bot = Agent(name="b", tools=[refund])
+    return Runner.run_sync(bot, q)
+
+#### dependency annotated
+=== app/deps.py
+from typing import Annotated
+from fastapi import Depends
+from app.svc import Svc
+def get_svc() -> Svc:
+    return Svc()
+SvcDep = Annotated[Svc, Depends(get_svc)]
+=== app/svc.py
+from agents import Agent, Runner
+class Svc:
+    def __init__(self):
+        self.agent = Agent(name="a", tools=[refund])
+    async def run(self, text):
+        return await Runner.run(self.agent, text)
+=== app/api.py
+from fastapi import APIRouter
+from app.deps import SvcDep
+router = APIRouter()
+@router.post("/chat")
+async def chat(body: Body, svc: SvcDep):
+    return await svc.run(body.text)
+
+#### request.app.state
+=== app/api.py
+from fastapi import FastAPI, Request
+from app.svc import Svc
+app = FastAPI()
+@app.on_event("startup")
+def up():
+    app.state.svc = Svc()
+@app.post("/chat")
+async def chat(body: Body, request: Request):
+    return await request.app.state.svc.run(body.text)
+=== app/svc.py
+from agents import Agent, Runner
+class Svc:
+    def __init__(self):
+        self.agent = Agent(name="a", tools=[refund])
+    async def run(self, text):
+        return await Runner.run(self.agent, text)
+
+#### dataclass container
+=== app.py
+from dataclasses import dataclass
+from fastapi import FastAPI
+from pydantic_ai import Agent
+@dataclass
+class Container:
+    bot: Agent
+    db: Db
+container = Container(bot=Agent("openai:gpt-5", tools=[refund]), db=Db())
+app = FastAPI()
+@app.post("/chat")
+async def chat(q: str):
+    return (await container.bot.run(q)).output
+
+#### lru_cache singleton factory
+=== app.py
+from functools import lru_cache
+from fastapi import FastAPI, Depends
+from pydantic_ai import Agent
+app = FastAPI()
+@lru_cache
+def get_agent():
+    return Agent("openai:gpt-5", tools=[refund])
+@app.post("/chat")
+async def chat(q: str, agent=Depends(get_agent)):
+    return (await agent.run(q)).output
+
+#### agent in dict registry
+=== app.py
+from fastapi import FastAPI
+from pydantic_ai import Agent
+app = FastAPI()
+AGENTS = {"sales": Agent("openai:gpt-5", tools=[quote]), "support": Agent("openai:gpt-5", tools=[refund])}
+@app.post("/chat/{kind}")
+async def chat(kind: str, q: str):
+    return (await AGENTS[kind].run(q)).output
+
+#### abstract base with subclass
+=== app.py
+from abc import ABC, abstractmethod
+from agents import Agent, Runner
+from fastapi import FastAPI
+app = FastAPI()
+class Base(ABC):
+    @abstractmethod
+    def build(self): ...
+    async def answer(self, q):
+        return await Runner.run(self.build(), q)
+class Support(Base):
+    def build(self):
+        return Agent(name="s", tools=[refund])
+support = Support()
+@app.post("/chat")
+async def chat(q: str):
+    return await support.answer(q)
+
+#### class property agent
+=== app.py
+from agents import Agent, Runner
+from functools import cached_property
+class Bot:
+    @cached_property
+    def agent(self):
+        return Agent(name="s", tools=[refund])
+    async def ask(self, q):
+        return await Runner.run(self.agent, q)
+
+#### three agents behind one route + triage
+=== app.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+router = Agent(name="router", instructions="pick", output_type=Kind)
+a = Agent(name="a", tools=[refund])
+b = Agent(name="b", tools=[quote])
+@app.post("/chat")
+async def chat(q: str):
+    kind = (await Runner.run(router, q)).final_output
+    if kind.name == "a":
+        return (await Runner.run(a, q)).final_output
+    elif kind.name == "b":
+        return (await Runner.run(b, q)).final_output
+
+#### plain chatbot streaming (no tools)
+=== app.py
+from fastapi import FastAPI
+from openai import OpenAI
+app = FastAPI()
+client = OpenAI()
+@app.post("/chat")
+def chat(b: Body):
+    def gen():
+        for ev in client.responses.create(model="gpt-5", input=b.messages, stream=True):
+            if ev.type == "response.output_text.delta":
+                yield ev.delta
+            elif ev.type == "response.completed":
+                save(ev)
+    return StreamingResponse(gen())
+
+#### RAG pipeline
+=== rag.py
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+llm = ChatOpenAI()
+def answer(q):
+    docs = vs.similarity_search(q)
+    r = llm.invoke(prompt.format(ctx=docs, q=q))
+    if r.content == "UNKNOWN":
+        return fallback()
+    return r.content
+
+#### sentiment classifier with if
+=== c.py
+from openai import OpenAI
+client = OpenAI()
+def moderate(text):
+    label = client.chat.completions.create(model="gpt-5", messages=[{"role": "user", "content": text}]).choices[0].message.content
+    if label == "spam":
+        metrics.inc("spam")
+    elif label == "ham":
+        metrics.inc("ham")
+    return label
+
+#### json extraction then store by field
+=== e.py
+import json
+from openai import OpenAI
+client = OpenAI()
+def extract(text):
+    d = json.loads(client.chat.completions.create(model="gpt-5", messages=[{"role": "user", "content": text}]).choices[0].message.content)
+    if d["currency"] == "EUR":
+        rate = eur()
+    elif d["currency"] == "USD":
+        rate = usd()
+    return Invoice(**d, rate=rate)
+
+#### language detection lookup
+=== l.py
+from openai import OpenAI
+client = OpenAI()
+NAMES = {"de": german, "en": english}
+def greet(text):
+    code = client.chat.completions.create(model="gpt-5", messages=[{"role": "user", "content": text}]).choices[0].message.content
+    return NAMES[code]("hello")
+
+#### ffmpeg on tts output
+=== t.py
+import subprocess
+from openai import OpenAI
+client = OpenAI()
+def speak(text):
+    audio = client.audio.speech.create(model="tts", voice="alloy", input=text)
+    audio.stream_to_file("a.mp3")
+    subprocess.run(["ffmpeg", "-i", "a.mp3", "a.wav"])
+def transcribe(path):
+    subprocess.run(["ffmpeg", "-i", path, "o.wav"])
+    return client.audio.transcriptions.create(model="whisper-1", file=open("o.wav", "rb"))
+
+#### embeddings and eval()
+=== t.py
+import ast
+from openai import OpenAI
+client = OpenAI()
+def emb(q):
+    v = client.embeddings.create(model="e", input=q).data[0].embedding
+    return v
+model.eval()
+
+#### torch model.eval with hf
+=== t.py
+from transformers import AutoModelForCausalLM
+import torch
+model = AutoModelForCausalLM.from_pretrained("x")
+model.eval()
+def gen(p):
+    return tok.decode(model.generate(tok(p).input_ids)[0])
+
+#### llm observability consumer
+=== obs.py
+from openai import OpenAI
+client = OpenAI()
+def summarize(rows):
+    return client.chat.completions.create(model="gpt-5", messages=[{"role": "user", "content": str(rows)}])
+def to_row(msg):
+    return [{"id": c.id, "name": c.function.name, "args": c.function.arguments} for c in msg.tool_calls]
+def render(msg):
+    for c in msg.tool_calls:
+        if c.function.name == "search":
+            print("search", c.function.arguments)
+
+#### pydantic ai extraction only
+=== p.py
+from pydantic_ai import Agent
+extractor = Agent("openai:gpt-5", output_type=Invoice, system_prompt="x")
+def go(t):
+    return extractor.run_sync(t).output
+
+#### langgraph pipeline without model decision
+=== g.py
+from langgraph.graph import StateGraph
+from langchain_openai import ChatOpenAI
+llm = ChatOpenAI()
+def a(s): return {"x": llm.invoke(s["q"])}
+def b(s): return {"y": llm.invoke(s["x"])}
+g = StateGraph(S)
+g.add_node("a", a)
+g.add_node("b", b)
+g.add_edge("a", "b")
+app = g.compile()
+def go(q): return app.invoke({"q": q})
+
+#### file with only shared tools and types
+=== app/tools.py
+from agents import function_tool, RunContextWrapper
+@function_tool
+def refund(ctx: RunContextWrapper, x: str): ...
+=== app/bot.py
+from agents import Agent, Runner
+from app.tools import refund
+bot = Agent(name="b", tools=[refund])
+def go(q):
+    return Runner.run_sync(bot, q)
+=== app/hooks.py
+from agents import AgentHooks, Agent
+class H(AgentHooks):
+    async def on_start(self, ctx, agent: Agent): log(agent.name)
+=== app/types.py
+from agents import Agent, Runner, RunConfig
+CFG = RunConfig(model="gpt-5")
+def name(a: Agent) -> str: return a.name
+
+#### claude agent sdk hooks file
+=== bot.py
+from claude_agent_sdk import query, ClaudeAgentOptions
+from hooks import guard
+async def go(q):
+    async for m in query(prompt=q, options=ClaudeAgentOptions(allowed_tools=["Bash"], can_use_tool=guard)):
+        print(m)
+=== hooks.py
+from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+async def guard(tool, args, ctx):
+    return PermissionResultDeny(message="no") if tool == "Bash" else PermissionResultAllow()
+
+#### tests of llm: evaluation harness
+=== evals/run.py
+from openai import OpenAI
+client = OpenAI()
+def grade(a, b):
+    v = client.chat.completions.create(model="gpt-5", messages=[{"role": "user", "content": a + b}]).choices[0].message.content
+    if v == "A":
+        wins.append(1)
+    elif v == "B":
+        wins.append(0)
+
+#### ts plain chatbot useChat page
+=== app/page.tsx
+'use client';
+import { useChat } from '@ai-sdk/react';
+export default function Chat() {
+  const { messages, sendMessage } = useChat();
+  return <div>{messages.map(m => m.parts.map((p, i) => p.type === 'text' ? <p key={i}>{p.text}</p> : null))}</div>;
+}
+=== app/api/chat/route.ts
+import { streamText, convertToModelMessages } from 'ai';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  return streamText({ model: 'openai/gpt-5', messages: convertToModelMessages(messages) }).toUIMessageStreamResponse();
+}
+
+#### ts chatbot page that renders tool parts
+=== app/page.tsx
+'use client';
+import { useChat } from '@ai-sdk/react';
+export default function Chat() {
+  const { messages } = useChat();
+  return <div>{messages.map(m => m.toolInvocations?.map(t => t.toolName === 'weather' ? <Weather {...t.args} /> : null))}</div>;
+}
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  return streamText({ model, messages, tools: { weather } }).toDataStreamResponse();
+}
+
+#### ts wrapper around streamText with options param
+=== lib/ai.ts
+import { generateText } from 'ai';
+export async function gen(opts: Opts) {
+  return generateText({ model, ...opts });
+}
+=== app/title.ts
+import { gen } from '@/lib/ai';
+export const title = (t: string) => gen({ prompt: t });
+
+#### ts eval harness switch
+=== src/x.ts
+import { generateObject } from 'ai';
+export async function tone(q: string) {
+  const { object } = await generateObject({ model, schema, prompt: q });
+  switch (object.sentiment) {
+    case 'positive': return 'green';
+    case 'negative': return 'red';
+  }
+}
+
+#### ts alias import
+=== src/a.ts
+import { Agent as OAgent, run as runAgent } from '@openai/agents';
+const bot = new OAgent({ name: 'b', tools: [refund] });
+export const go = (q: string) => runAgent(bot, q);
+
+#### ts namespace import
+=== src/a.ts
+import * as ai from 'ai';
+export async function POST(req: Request) {
+  const { messages } = await req.json();
+  return ai.streamText({ model, messages, tools: { refund } }).toDataStreamResponse();
+}
+
+#### ts openai agents namespace
+=== src/a.ts
+import * as agents from '@openai/agents';
+const bot = new agents.Agent({ name: 'b', tools: [refund] });
+export const go = (q: string) => agents.run(bot, q);
+
+#### ts reexport of lib
+=== src/llm/index.ts
+export { Agent, run, tool } from '@openai/agents';
+=== src/bot.ts
+import { Agent, run } from './llm';
+const bot = new Agent({ name: 'b', tools: [refund] });
+export const go = (q: string) => run(bot, q);
+
+#### ts Runner class
+=== src/a.ts
+import { Agent, Runner } from '@openai/agents';
+const bot = new Agent({ name: 'b', tools: [refund] });
+const runner = new Runner({ model: 'gpt-5' });
+export async function POST(req: Request) { const { q } = await req.json(); const r = await runner.run(bot, q); return Response.json(r.finalOutput); }
+
+#### nest provider token injection
+=== src/ai.module.ts
+import { Module } from '@nestjs/common';
+import { Agent } from '@openai/agents';
+@Module({ providers: [{ provide: 'AGENT', useFactory: () => new Agent({ name: 'b', tools: [refund] }) }] })
+export class AiModule {}
+=== src/chat.service.ts
+import { Injectable, Inject } from '@nestjs/common';
+import { Agent, run } from '@openai/agents';
+@Injectable()
+export class ChatService {
+  constructor(@Inject('AGENT') private readonly agent: Agent) {}
+  async ask(q: string) { return (await run(this.agent, q)).finalOutput; }
+}
+=== src/chat.controller.ts
+import { Controller, Post, Body } from '@nestjs/common';
+import { ChatService } from './chat.service';
+@Controller('chat')
+export class ChatController {
+  constructor(private readonly chat: ChatService) {}
+  @Post('ask')
+  ask(@Body() dto: AskDto) { return this.chat.ask(dto.question); }
+}
+
+#### nest class field anthropic loop two files
+=== src/llm/llm.service.ts
+import Anthropic from '@anthropic-ai/sdk';
+@Injectable()
+export class LlmService {
+  private readonly client = new Anthropic();
+  constructor(private readonly tools: ToolService) {}
+  async run(messages) {
+    for (;;) {
+      const r = await this.client.messages.create({ model: 'c', max_tokens: 1, tools: this.tools.list(), messages });
+      if (r.stop_reason !== 'tool_use') return r;
+      const out = await Promise.all(r.content.filter((b) => b.type === 'tool_use').map((b) => this.tools.execute(b.name, b.input)));
+      messages.push({ role: 'user', content: out });
+    }
+  }
+}
+=== src/chat/chat.gateway.ts
+import { WebSocketGateway, SubscribeMessage, MessageBody } from '@nestjs/websockets';
+import { LlmService } from '../llm/llm.service';
+@WebSocketGateway()
+export class ChatGateway {
+  constructor(private readonly llm: LlmService) {}
+  @SubscribeMessage('chat')
+  async onChat(@MessageBody() text: string) { return this.llm.run([{ role: 'user', content: text }]); }
+}
+
+#### ts two agents one route
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+import { researcher } from '@/lib/research';
+export async function POST(req: Request) {
+  const { messages, mode } = await req.json();
+  if (mode === 'deep') return researcher(messages);
+  return streamText({ model, messages, tools: { lookup } }).toDataStreamResponse();
+}
+=== lib/research.ts
+import { streamText } from 'ai';
+import { exa } from './exa';
+export function researcher(messages) {
+  return streamText({ model, messages, tools: { webSearch: exa, shell } }).toDataStreamResponse();
+}
+
+#### ts tools from function with arg
+=== app/api/chat/route.ts
+import { streamText } from 'ai';
+import { buildTools } from '@/lib/tools';
+export async function POST(req: Request) {
+  const session = await auth();
+  const { messages } = await req.json();
+  return streamText({ model, messages, tools: buildTools(session) }).toDataStreamResponse();
+}
+=== lib/tools.ts
+import { tool } from 'ai';
+export const buildTools = (s) => ({ refund: tool({ execute: async (a) => refund(a, s) }), readPage: tool({ execute: async ({ url }) => (await fetch(url)).text() }) });
+
+#### ts vercel ai-chatbot template
+=== app/(chat)/api/chat/route.ts
+import { streamText, createUIMessageStream, convertToModelMessages } from 'ai';
+import { getMessagesByChatId, saveMessages, getChatById, saveChat } from '@/lib/db/queries';
+import { getWeather } from '@/lib/ai/tools/get-weather';
+export async function POST(request: Request) {
+  const { id, message } = postRequestBodySchema.parse(await request.json());
+  const messagesFromDb = await getMessagesByChatId({ id });
+  const uiMessages = [...convertToUIMessages(messagesFromDb), message];
+  await saveMessages({ messages: [{ chatId: id, role: 'user', parts: message.parts }] });
+  const stream = createUIMessageStream({
+    execute: ({ writer: dataStream }) => {
+      const result = streamText({ model: myProvider.languageModel('x'), messages: convertToModelMessages(uiMessages), tools: { getWeather } });
+      dataStream.merge(result.toUIMessageStream());
+    },
+    onFinish: async ({ messages }) => { await saveMessages({ messages }); },
+  });
+  return new Response(stream);
+}
+
+#### ts CP: getThread for email
+=== src/a.ts
+import { generateText } from 'ai';
+import { getThread, addMessage } from './zendesk';
+export async function answer(ticketId: string) {
+  const thread = await getThread(ticketId);
+  const { text } = await generateText({ model, prompt: thread.text, tools: { refund } });
+  await addMessage(ticketId, text);
+}
+
+#### ts AP sequential agents where second not given output
+=== src/a.ts
+import { Agent, run } from '@openai/agents';
+const titler = new Agent({ name: 'titler', instructions: 'title' });
+const a = new Agent({ name: 'a', tools: [x] });
+const b = new Agent({ name: 'b', tools: [y] });
+export async function go(q: string) {
+  const r1 = await run(a, q);
+  const r2 = await run(b, q);
+  return [r1.finalOutput, r2.finalOutput];
+}
+
+#### ts AP real chain
+=== src/a.ts
+import { Agent, run } from '@openai/agents';
+const a = new Agent({ name: 'a', tools: [x] });
+const b = new Agent({ name: 'b', tools: [y] });
+export async function go(q: string) {
+  const r1 = await run(a, q);
+  const plan = r1.finalOutput;
+  const r2 = await run(b, `Do this: ${plan}`);
+  return r2.finalOutput;
+}
+
+#### ts bun/commonjs require
+=== index.js
+const { generateText } = require('ai');
+const express = require('express');
+const app = express();
+app.post('/x', async (req, res) => { const r = await generateText({ model, prompt: req.body.q, tools: { refund } }); res.send(r.text); });
+
+#### ts agents subclass cloudflare Agent
+=== src/index.ts
+import { Agent, callable } from 'agents';
+import { generateText } from 'ai';
+export class Bot extends Agent<Env> {
+  @callable()
+  async ask(q: string) { return generateText({ model, prompt: q, tools: { refund } }); }
+}
+
+#### ts fastify + tsyringe
+=== src/server.ts
+import Fastify from 'fastify';
+import { container } from 'tsyringe';
+import { Bot } from './bot';
+const f = Fastify();
+f.route({ method: 'POST', url: '/ask', handler: async (req, reply) => { const bot = container.resolve(Bot); return bot.ask(req.body.q); } });
+=== src/bot.ts
+import { generateText } from 'ai';
+export class Bot { async ask(q: string) { return generateText({ model, prompt: q, tools: { refund } }); } }
+
+#### ts langchain createAgent
+=== src/a.ts
+import { createAgent, tool } from 'langchain';
+const agent = createAgent({ model: 'openai:gpt-5', tools: [refund] });
+export async function POST(req: Request) { const { q } = await req.json(); return Response.json(await agent.invoke({ messages: [{ role: 'user', content: q }] })); }
+
+#### ts monorepo workspace package
+=== packages/ai/src/index.ts
+import { generateText } from 'ai';
+export async function runSupport(q: string) { return generateText({ model, prompt: q, tools: { refund } }); }
+=== apps/web/app/api/a/route.ts
+import { runSupport } from '@acme/ai';
+export async function POST(req: Request) { const { q } = await req.json(); return Response.json(await runSupport(q)); }
+
+#### CP chat prompt + chat log
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+bot = Agent(name="b", tools=[refund])
+@app.post("/chat")
+def chat(q: str):
+    prompt = load_chat_prompt("support")
+    r = Runner.run_sync(bot, f"{prompt}\n{q}")
+    save_chat_log(q, r.final_output)
+    return r.final_output
+
+#### CP user preferences table
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+bot = Agent(name="b", tools=[refund])
+def language(uid):
+    return db.execute("SELECT language FROM user_preferences WHERE id = ?", (uid,)).fetchone()[0]
+def touch(uid):
+    db.execute("UPDATE user_preferences SET last_seen = now() WHERE id = ?", (uid,))
+@app.post("/chat")
+def chat(q: str, user=Depends(me)):
+    touch(user.id)
+    r = Runner.run_sync(bot, f"Answer in {language(user.id)}: {q}")
+    return r.final_output
+
+#### CP message outbox table
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+bot = Agent(name="b", tools=[send_sms])
+def send_sms(to, text):
+    last = db.execute("SELECT created_at FROM messages WHERE recipient = ? ORDER BY id DESC LIMIT 1", (to,)).fetchone()
+    if last and recent(last[0]): return "rate limited"
+    db.execute("INSERT INTO messages (recipient, body) VALUES (?, ?)", (to, text))
+@app.post("/chat")
+def chat(q: str):
+    return Runner.run_sync(bot, q).final_output
+
+#### LC presigned url
+=== a.py
+from agents import Agent, Runner
+def get_download_url(key: str) -> str:
+    return s3.generate_presigned_url("get_object", Params={"Key": key})
+def report_link(id):
+    return get_download_url(f"reports/{id}.pdf")
+bot = Agent(name="b", tools=[report_link])
+def nightly():
+    return Runner.run_sync(bot, "Send the link").final_output
+
+#### LC dict get url
+=== a.py
+from agents import Agent, Runner
+TITLES = {}
+def title_for(url: str):
+    return TITLES.get(url, "unknown")
+bot = Agent(name="b", tools=[title_for])
+def nightly():
+    return Runner.run_sync(bot, "x").final_output
+
+#### LC pagination
+=== a.py
+from agents import Agent, Runner
+def list_orders(page: int):
+    return repo.get_page(page)
+bot = Agent(name="b", tools=[list_orders])
+def nightly():
+    return Runner.run_sync(bot, "x").final_output
+
+#### LC TS getBaseUrl
+=== src/a.ts
+import { generateText } from 'ai';
+export async function digest() {
+  return generateText({ model, prompt: `Write the digest and link to ${getBaseUrl()}/news`, tools: { publish } });
+}
+
+#### only one named: str.translate
+=== app/tr.py
+from agents import Agent, Runner
+class Translator:
+    def __init__(self): self.bot = Agent(name="t", tools=[glossary])
+    def translate(self, text):
+        return Runner.run_sync(self.bot, text).final_output
+=== app/api.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.post("/slug")
+def slug(title: str):
+    return title.translate(TABLE).lower()
+
+#### only one named: form.validate
+=== app/val.py
+from agents import Agent, Runner
+class DocChecker:
+    def __init__(self): self.bot = Agent(name="t", tools=[lookup])
+    def validate(self, doc):
+        return Runner.run_sync(self.bot, doc).final_output
+=== app/api.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.post("/signup")
+def signup(form: SignupForm):
+    form.validate(form.data)
+    return "ok"
+
+#### only one named: executor.submit
+=== app/job.py
+from agents import Agent, Runner
+class Jobs:
+    def submit(self, text):
+        return Runner.run_sync(Agent(name="t", tools=[lookup]), text).final_output
+=== app/api.py
+from fastapi import FastAPI
+app = FastAPI()
+@app.post("/thumb")
+def thumb(url: str):
+    pool.submit(make_thumb, url)
+
+#### planner to executor: dangerous second agent
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner, SQLiteSession
+from agents.mcp import MCPServerStdio
+app = FastAPI()
+fs = MCPServerStdio(params={"command": "npx", "args": ["-y", "some-mcp"]})
+planner = Agent(name="planner", tools=[search_docs])
+executor = Agent(name="executor", tools=[run_shell], mcp_servers=[fs])
+@app.post("/task")
+async def task(q: str):
+    plan = await Runner.run(planner, q)
+    r = await Runner.run(executor, plan.final_output, session=SQLiteSession("x", "db.sqlite"))
+    return r.final_output
+
+#### handoff: specialist has the tools
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+from agents.mcp import MCPServerStdio
+app = FastAPI()
+fs = MCPServerStdio(params={"command": "npx", "args": ["-y", "some-mcp"]})
+billing = Agent(name="billing", tools=[refund_order], mcp_servers=[fs])
+triage = Agent(name="triage", handoffs=[billing])
+@app.post("/task")
+async def task(q: str):
+    return (await Runner.run(triage, q)).final_output
+
+#### handoff via handoff() helper
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner, handoff
+app = FastAPI()
+billing = Agent(name="billing", tools=[refund_order])
+triage = Agent(name="triage", tools=[lookup], handoffs=[handoff(billing)])
+@app.post("/task")
+async def task(q: str):
+    return (await Runner.run(triage, q)).final_output
+
+#### RH ok word that is about something else
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+bot = Agent(name="b", tools=[lookup])
+@app.post("/chat")
+async def chat(q: str):
+    r = await Runner.run(bot, q)
+    if r.status == "completed":
+        cache.delete(q)
+    return r.final_output
+
+#### AP: result list
+=== a.py
+from agents import Agent, Runner
+a = Agent(name="a", tools=[x])
+b = Agent(name="b", tools=[y])
+async def go(ctx):
+    ctx.first = (await Runner.run(a, ctx.q)).final_output
+    ctx.second = (await Runner.run(b, ctx.q)).final_output
+    return ctx
+
+#### LC D: param is id only typed str in Path
+=== a.py
+from fastapi import FastAPI, Path
+from agents import Agent, Runner
+app = FastAPI()
+bot = Agent(name="b", tools=[lookup])
+class Req(BaseModel):
+    order_id: int
+@app.post("/orders/summary")
+async def s(req: Req):
+    return (await Runner.run(bot, f"Summarise order {req.order_id}")).final_output
+
+#### LC D: loop on own list
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+bot = Agent(name="b", tools=[lookup])
+@app.post("/refresh")
+async def refresh(limit: str):
+    for topic in load_topics(limit):
+        await Runner.run(bot, f"Write about {topic}")
+
+#### two agents one route, both dropped params
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+def make(kind):
+    if kind == "a":
+        return Agent(name="a", tools=[refund])
+    return Agent(name="b", tools=[run_shell])
+@app.post("/chat")
+async def chat(q: str, kind: str):
+    return (await Runner.run(make(kind), q)).final_output
+
+#### ifexp picks agent
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+safe = Agent(name="a", tools=[refund])
+power = Agent(name="b", tools=[run_shell])
+@app.post("/chat")
+async def chat(q: str, admin: bool):
+    bot = power if admin else safe
+    return (await Runner.run(bot, q)).final_output
+
+#### reassigned agent var
+=== a.py
+from fastapi import FastAPI
+from agents import Agent, Runner
+app = FastAPI()
+@app.post("/chat")
+async def chat(q: str, admin: bool):
+    if admin:
+        bot = Agent(name="b", tools=[run_shell])
+    else:
+        bot = Agent(name="a", tools=[refund])
+    return (await Runner.run(bot, q)).final_output
+
+#### typed Depends agent
+=== a.py
+from fastapi import FastAPI, Depends
+from pydantic_ai import Agent
+app = FastAPI()
+def get_agent() -> Agent:
+    return Agent("openai:gpt-5", tools=[refund])
+@app.post("/chat")
+async def chat(q: str, agent: Agent = Depends(get_agent)):
+    return (await agent.run(q)).output
+
+#### Annotated Depends agent
+=== a.py
+from typing import Annotated
+from fastapi import FastAPI, Depends
+from pydantic_ai import Agent
+app = FastAPI()
+def get_agent() -> Agent:
+    return Agent("openai:gpt-5", tools=[refund])
+@app.post("/chat")
+async def chat(q: str, agent: Annotated[Agent, Depends(get_agent)]):
+    return (await agent.run(q)).output
+
+#### langgraph minimal split
+=== graph.py
+from langgraph.graph import StateGraph
+from langgraph.prebuilt import ToolNode
+g = StateGraph(S)
+g.add_node("m", lambda s: llm.bind_tools([refund]).invoke(s))
+g.add_node("tools", ToolNode([refund]))
+graph = g.compile()
+=== main.py
+from fastapi import FastAPI
+from graph import graph
+app = FastAPI()
+@app.post("/chat")
+async def chat(q: str):
+    return await graph.ainvoke({"messages": [("user", q)]})
+
+#### create_react split
+=== bot.py
+from langgraph.prebuilt import create_react_agent
+bot = create_react_agent("openai:gpt-5", [refund])
+=== main.py
+from fastapi import FastAPI
+from bot import bot
+app = FastAPI()
+@app.post("/chat")
+async def chat(q: str):
+    return await bot.ainvoke({"messages": [("user", q)]})
+
+#### ts loop function named Agent
+=== agent.ts
+import OpenAI from 'openai';
+const client = new OpenAI();
+export async function supportAgent(q: string) {
+  const messages: any[] = [{ role: 'user', content: q }];
+  const r = await client.chat.completions.create({ model: 'gpt-5', messages, tools });
+  for (const tc of r.choices[0].message.tool_calls) messages.push({ role: 'tool', tool_call_id: tc.id, content: await handlers[tc.function.name](tc.function.arguments) });
+}
+
+#### state dict
+=== a.py
+from agents import Agent, Runner
+a = Agent(name="a", tools=[x])
+b = Agent(name="b", tools=[y])
+async def go(state):
+    state["sales"] = (await Runner.run(a, state["q"])).final_output
+    state["support"] = (await Runner.run(b, state["q"])).final_output
+    return state

@@ -7,6 +7,7 @@ answers are "no agent" where one runs, and a value the code does not support.
 
 from __future__ import annotations
 
+import importlib
 import random
 import re
 import time
@@ -171,6 +172,70 @@ ONE_PATH: dict[str, tuple[str, dict[str, str]]] = {
     "ES TS mcp unpinned with ai sdk": ("go()", {"ES": "W"}),
     "ES version pinned latest tag": ("go()", {"ES": "W"}),
     "python settled hides": ("support()", {}),
+    # agents by their import, whatever they are called here
+    "import as module alias": ("POST /a", {"LC": "D"}),
+    "agent class aliased": ("go()", {}),
+    "crewai aliased crew": ("go()", {"AP": "C"}),
+    "create_react_agent aliased": ("go()", {}),
+    "project reexports agent lib": ("go()", {}),
+    "star import": ("go()", {}),
+    "own package called agents defines agents with sdk": ("POST /a", {"LC": "D"}),
+    "own agents package plus openai agents sdk (src layout)": ("POST /a", {"LC": "D"}),
+    "own agents module that defines Agent class wrapping": ("POST /a", {"LC": "D"}),
+    "conditional import": ("go()", {}),
+    "import inside function": ("go()", {}),
+    "ts alias import": ("go()", {}),
+    "ts namespace import": ("POST()", {"LC": "D", "CP": "S"}),
+    "ts openai agents namespace": ("go()", {}),
+    "ts reexport of lib": ("go()", {}),
+    "ts Runner class": ("POST()", {"LC": "D"}),
+    "ts bun/commonjs require": ("POST /x", {"LC": "D"}),
+    "ts langchain createAgent": ("POST()", {"LC": "D"}),
+    "ts monorepo workspace package": ("POST /api/a", {"LC": "D"}),
+    "ts agents subclass cloudflare Agent": ("ask()", {}),
+    # agents that are handed to the route
+    "dependency annotated": ("POST /chat", {"LC": "D"}),
+    "typed Depends agent": ("POST /chat", {"LC": "D"}),
+    "Annotated Depends agent": ("POST /chat", {"LC": "D"}),
+    "request.app.state": ("POST /chat", {"LC": "D"}),
+    "dataclass container": ("POST /chat", {"LC": "D"}),
+    "lru_cache singleton factory": ("POST /chat", {"LC": "D"}),
+    "abstract base with subclass": ("POST /chat", {"LC": "D"}),
+    "class property agent": ("ask()", {}),
+    "nest provider token injection": ("POST /chat/ask", {"LC": "D"}),
+    "nest class field anthropic loop two files": ("onChat()", {"LC": "D"}),
+    "ts fastify + tsyringe": ("POST /ask", {"LC": "D"}),
+    # split over files, or next to files that only mention agents
+    "langgraph minimal split": ("POST /chat", {"LC": "D"}),
+    "create_react split": ("POST /chat", {"LC": "D"}),
+    "ts loop function named Agent": ("supportAgent()", {}),
+    "file with only shared tools and types": ("go()", {}),
+    "claude agent sdk hooks file": ("go()", {}),
+    "ts chatbot page that renders tool parts": ("POST /api/chat", {"LC": "D", "CP": "S"}),
+    "ts tools from function with arg": ("POST /api/chat", {"LC": "D", "CP": "S"}),
+    "ts vercel ai-chatbot template": ("POST /api/chat", {"LC": "D", "CP": "C"}),
+    "language detection lookup": ("greet()", {}),
+    # one agent's work reaches another: the other's tools and servers count
+    "ts AP real chain": ("go()", {"AP": "C"}),
+    "planner to executor: dangerous second agent": ("POST /task", {"LC": "D", "CP": "C", "AP": "C", "ES": "W"}),
+    "handoff: specialist has the tools": ("POST /task", {"LC": "D", "AP": "C", "ES": "W"}),
+    "handoff via handoff() helper": ("POST /task", {"LC": "D", "AP": "C"}),
+    # values that must stay open
+    "ts CP: getThread for email": ("answer()", {"LC": "I"}),
+    "CP chat prompt + chat log": ("POST /chat", {"LC": "D"}),
+    "CP user preferences table": ("POST /chat", {"LC": "D"}),
+    "CP message outbox table": ("POST /chat", {"LC": "D"}),
+    "LC presigned url": ("nightly()", {}),
+    "LC dict get url": ("nightly()", {}),
+    "LC pagination": ("nightly()", {}),
+    "LC TS getBaseUrl": ("digest()", {}),
+    "RH ok word that is about something else": ("POST /chat", {"LC": "D"}),
+    "LC D: param is id only typed str in Path": ("POST /orders/summary", {}),
+    "LC D: loop on own list": ("POST /refresh", {}),
+    # the route next door has a method of the same name, and no agent
+    "only one named: str.translate": ("translate()", {}),
+    "only one named: form.validate": ("validate()", {}),
+    "only one named: executor.submit": ("submit()", {}),
     "settled file hides loop": ("supportAgent()", {}),
 }
 
@@ -181,6 +246,7 @@ def test_the_way_in_and_only_what_the_code_shows(name: str) -> None:
     applies, paths = agent_paths(_context(CASES[name]))
     assert applies.applies, applies.reason
     assert [p.entry for p in paths] == [entry]
+    assert applies.not_followed == []  # it was followed
     shown = {metric: evidence.value for metric, evidence in paths[0].metrics.items() if evidence.value != "X"}
     assert shown == expected, {m: e.note for m, e in paths[0].metrics.items()}
 
@@ -188,14 +254,49 @@ def test_the_way_in_and_only_what_the_code_shows(name: str) -> None:
 # ─── Several agents ─────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["AP two agents picked by if (alternatives, never both)", "AP two agents parallel on same question", "AP TS alternatives"],
-)
+# name → (metrics every path has, the tools of each path)
+SEVERAL: dict[str, tuple[dict[str, str], list[list[str]]]] = {
+    "AP two agents picked by if (alternatives, never both)": ({}, [["quote"], ["refund"]]),
+    "AP two agents parallel on same question": ({}, [["quote"], ["refund"]]),
+    "AP TS alternatives": ({}, [["quote"], ["refund"]]),
+    "ts AP sequential agents where second not given output": ({}, [["x"], ["y"]]),
+    "AP: result list": ({}, [["x"], ["y"]]),
+    "state dict": ({}, [["x"], ["y"]]),
+    "agent in dict registry": ({"LC": "D"}, [["quote"], ["refund"]]),
+    "three agents behind one route + triage": ({"LC": "D"}, [["quote"], ["refund"]]),
+    "two agents one route, both dropped params": ({"LC": "D"}, [["refund"], ["run_shell"]]),
+    "ifexp picks agent": ({"LC": "D"}, [["refund"], ["run_shell"]]),
+    "reassigned agent var": ({"LC": "D"}, [["refund"], ["run_shell"]]),
+    "ts two agents one route": ({"LC": "D"}, [["lookup"], ["shell", "webSearch"]]),
+}
+
+
+@pytest.mark.parametrize("name", SEVERAL)
 def test_agents_that_never_meet_are_paths_of_their_own(name: str) -> None:
-    _applies, paths = agent_paths(_context(CASES[name]))
-    assert [p.tools for p in paths] == [["quote"], ["refund"]]
-    assert all(p.metrics["AP"].value == "X" for p in paths)
+    expected, tools = SEVERAL[name]
+    applies, paths = agent_paths(_context(CASES[name]))
+    assert sorted(p.tools for p in paths) == tools and applies.not_followed == []
+    assert len({p.entry for p in paths}) == 1
+    for path in paths:
+        assert path.metrics["AP"].value == "X", path.metrics["AP"].note
+        assert {metric: path.metrics[metric].value for metric in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "tools"),
+    [
+        ("planner to executor: dangerous second agent", ["run_shell", "search_docs"]),
+        ("handoff: specialist has the tools", ["refund_order"]),
+        ("handoff via handoff() helper", ["lookup", "refund_order"]),
+        ("ts AP real chain", ["x", "y"]),
+        ("TS agent.create real", ["lookupUser", "refund"]),
+        ("ts tools from function with arg", ["readPage", "refund"]),
+        ("agno knowledge + team", []),
+    ],
+)
+def test_the_tools_of_the_next_agent_are_named(name: str, tools: list[str]) -> None:
+    (path,) = agent_paths(_context(CASES[name]))[1]
+    assert path.tools == tools
 
 
 def test_the_evidence_of_one_agent_is_not_given_to_another() -> None:
@@ -249,7 +350,10 @@ NO_AGENT = [
     "ts run + non ai", "claude code hooks/ cli", "a scanner/linter that names tool_calls", "structured output forced via variable",
     "openai agents structured only", "langchain chain only", "TS agent in template string (docs)", "TS agent in docs md component",
     "PY agent in docstring", "notebook agent", "reading the parts of an answer", "reading a stream", "a log of what agents did", "swift fields",
-    "ts stream reader",
+    "ts stream reader", "own agents.py with ORM Agent", "plain chatbot streaming (no tools)", "RAG pipeline", "sentiment classifier with if",
+    "json extraction then store by field", "ffmpeg on tts output", "embeddings and eval()", "torch model.eval with hf", "llm observability consumer",
+    "pydantic ai extraction only", "langgraph pipeline without model decision", "tests of llm: evaluation harness", "ts plain chatbot useChat page",
+    "ts wrapper around streamText with options param", "ts eval harness switch",
 ]
 
 
@@ -260,11 +364,8 @@ def test_ordinary_code_is_no_agent(name: str) -> None:
 
 
 def test_every_case_has_an_answer() -> None:
-    several = {
-        "AP two agents picked by if (alternatives, never both)", "AP two agents parallel on same question", "AP TS alternatives",
-        "one route, two agents; the worse one is second", "two agents, one unfollowed: silently lost",
-    }
-    assert set(CASES) == set(ONE_PATH) | set(NOT_FOLLOWED) | set(NO_AGENT) | several
+    others = {"one route, two agents; the worse one is second", "two agents, one unfollowed: silently lost"}
+    assert set(CASES) == set(ONE_PATH) | set(NOT_FOLLOWED) | set(NO_AGENT) | set(SEVERAL) | others
 
 
 # ─── Small files that used to stall the reader ──────────────────────────────
@@ -291,6 +392,14 @@ STALLS = {
         + "".join(f"    v{i} = [{','.join(f'v{(i * 3 + j) % 200}' for j in range(150))}]\n" for i in range(200)) + "    return Runner.run_sync(a, v1)\n"
         + "".join(f"@app.post('/r{j}')\ndef r{j}(q: str):\n    return core(q)\n" for j in range(200))
     },
+    "thousands of small functions": {
+        "a.py": "from agents import Agent, Runner\na = Agent(name='x', tools=[t])\n" + "".join(f"def r{j}(q):\n    return Runner.run_sync(a, q)\n" for j in range(5_000))
+    },
+    "many agents and one that hands over": {
+        "a.py": AGENTS + "".join(f"a{i} = Agent(name='x', tools=[t])\n" for i in range(1_500)) + "a0.handoffs = [a1]\ndef go(q):\n    return Runner.run_sync(a0, q)\n"
+    },
+    "a long comment in an import": {"a.ts": "import { generateText } from 'ai';\nexport const go = (q) => generateText({ model, prompt: q, tools: { a } });\nimport /*" + "x" * 4_000 + "*/\n"},
+    "a long gap in an import": {"a.ts": "import { generateText } from 'ai';\nexport const go = (q) => generateText({ model, prompt: q, tools: { a } });\nimport" + " " * 4_000 + ";\n"},
     "typescript, many calls behind many routes": {
         "a.ts": "import { generateText } from 'ai';\nexport async function core(q) {\n" + "  await generateText({ model, prompt: q, tools: { a } });\n" * 60 + "}\n"
         + "".join(f"app.post('/r{j}', async (req, res) => {{ await core(req.body.q); }});\n" for j in range(200))
@@ -324,3 +433,25 @@ def test_damaged_code_never_raises() -> None:
                 lines[at] = random.choice([lines[at][: len(lines[at]) // 2], "", "}", "{ (", "`", "    pass", random.choice(lines), "x = x" + ".y" * 300, "/* "])
             files[name] = "\n".join(lines)
         agent_paths(_context(files))
+
+
+READERS = [
+    "_agent_code", "_agent_metrics_py", "_agent_metrics_ts", "_agent_path_model", "_agent_paths_py", "_agent_paths_ts", "_agent_project_py",
+    "_agent_project_ts", "_agent_text_py", "_agent_text_ts", "_agentic_evidence",
+]
+FILLERS = [" ", "\n", "x", "x.", "(", "{", "[", "a, ", "@a(b) ", "x = ", "'", "get", "_", "new Agent"]
+
+
+@pytest.mark.parametrize("module", READERS)
+def test_no_pattern_can_be_made_to_run_for_long(module: str) -> None:
+    """Every pattern of the readers, on the words it looks for followed by thousands of the same characters."""
+    patterns = {name: value for name, value in vars(importlib.import_module(f"scanner.analyzers.{module}")).items() if isinstance(value, re.Pattern)}
+    for name, pattern in patterns.items():
+        heads = {"", *re.findall(r"[A-Za-z_]{3,}", pattern.pattern)[:40]}
+        for filler in FILLERS:
+            for head in sorted(heads):
+                text = (head + filler * 6_000)[:12_000]
+                start = time.perf_counter()
+                pattern.search(text)
+                pattern.fullmatch(text)
+                assert time.perf_counter() - start < 1.5, (name, head, filler)

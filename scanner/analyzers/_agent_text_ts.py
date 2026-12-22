@@ -12,18 +12,21 @@ from dataclasses import replace
 from scanner.analyzers._agent_common import label
 from scanner.analyzers._agent_path_model import HISTORY_RE, Parts, Text, spread, stronger, strongest
 from scanner.analyzers._agent_project_ts import Project, Site, Span, Unit, names_between
+from scanner.analyzers._agent_text_py import ELSEWHERE_RE
 from scanner.analyzers._js_flow import _KEYWORDS, _LIBRARY_CALL_RE
 
 # A name with the members read from it (`body.messages`), or a member call (`.get(`).
 _WORD_RE = re.compile(r"(?<![\w$])(\.\s*)?((?:this\s*\.\s*)?[A-Za-z_$][\w$]{0,60})(\s*(?:<[^<>(){};]{0,60}>\s*)?\()?")
-_MEMBERS_RE = re.compile(r"(?:\s*[?!]?\.\s*[\w$]{1,60}|\s*\[[^\]\n]{0,60}\]){1,8}")
+_MEMBERS_RE = re.compile(r"(?:\s{0,40}[?!]?\.\s{0,40}[\w$]{1,60}|\s{0,40}\[[^\]\n]{0,60}\]){1,8}")
 _LOOKUP_RE = re.compile(r"(?:get|find|load|fetch|select|query|lookup|retrieve|search|read|open|exists|count|delete|similaritySearch)(?:[A-Z]\w{0,60})?")
+_BY_OTHERS = r"(?:Inbox|Unread\w{0,20}|E?[Mm]ails?|Tickets?|Issues?|Comments?|Reviews?|Attachments?|PullRequests?|News|Tweets?|Posts?)"
 _READS_OTHERS_RE = re.compile(
-    r"(?:read|get|fetch|search|list|load|scrape|crawl|browse|open)(?:[A-Z]\w{0,30})?(?:Inbox|Unread\w{0,20}|E?[Mm]ails?|Tickets?|Issues?|Comments?|Reviews?"
-    r"|Web|Web[Pp]ages?|Pages?|Urls?|URLs?|Site|Website|Attachments?|PullRequests?|News|Tweets?|Posts?)|innerText|textContent|innerHTML"
+    rf"(?:get|list|search|find)(?:[A-Z]\w{{0,30}})?{_BY_OTHERS}"
+    rf"|(?:read|fetch|load|scrape|crawl|browse|open|download|visit)(?:[A-Z]\w{{0,30}})?(?:{_BY_OTHERS}|Web|Web[Pp]ages?|Pages?|Urls?|URLs?|Site|Website)"
+    r"|innerText|textContent|innerHTML"
 )
 _READS_INDEX = frozenset({"similaritySearch", "similaritySearchWithScore", "getRelevantDocuments", "asRetriever"})
-_ELSEWHERE = r"(?!\w*(?:Unread|Inbox|Mail|Gmail|Slack|Sms|Latest|New))"
+_ELSEWHERE = r"(?!\w{0,60}(?:Unread|Inbox|Mail|Gmail|Slack|Sms|Latest|New))"
 LOADS_HISTORY_RE = re.compile(_ELSEWHERE + r"(?:get|load|fetch|find|read|list)\w{0,30}?(?:Messages|Chat|ChatHistory|History|Conversation|Thread)(?:(?:By|For)\w{0,30})?")
 STORES_HISTORY_RE = re.compile(
     r"(?<![\w$])" + _ELSEWHERE + r"((?:save|insert|store|append|add|upsert|persist)\w{0,30}?(?:Messages?|Chat|ChatHistory|History|Conversation|Thread))\s*\("
@@ -65,7 +68,9 @@ class TextFlow:
                 if name in _READS_INDEX or (name == "invoke" and "retriev" in code[max(span.start, word.start() - 40):word.start()].lower()):
                     found.texts.append(Text("S", *here, "a search over documents"))
                 elif LOADS_HISTORY_RE.fullmatch(name):
-                    found.texts.append(Text("H", *here, "the earlier conversation", loaded=here))
+                    theirs = ELSEWHERE_RE.search(source.imports.get(name, ("", ""))[0])
+                    kind = Text("I", *here, f"what `{label(name, 'a function')}()` reads") if theirs else Text("H", *here, "the earlier conversation", loaded=here)
+                    found.texts.append(kind)
                 elif _READS_OTHERS_RE.fullmatch(name):
                     found.texts.append(Text("I", *here, f"what `{label(name, 'a function')}()` reads"))
                 if _LOOKUP_RE.fullmatch(name):  # `loadReport(id)`: what comes back is what was stored

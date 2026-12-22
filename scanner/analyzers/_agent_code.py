@@ -126,7 +126,7 @@ def walk(node: ast.AST) -> Iterator[ast.AST]:
         yield inner
 
 
-def names_used(node: ast.AST) -> set[str]:
+def roots_used(node: ast.AST) -> set[str]:
     """``x`` and ``self.x`` in an expression; ``self`` alone says nothing."""
     out: set[str] = set()
     for inner in walk(node):
@@ -137,21 +137,79 @@ def names_used(node: ast.AST) -> set[str]:
     return out
 
 
-def holders(nodes: list[ast.AST], sources: dict[int, str]) -> dict[str, set[str]]:
-    """Which names hold whose answer. ``sources``: the id of a call → whose answer it returns."""
+def _dotted(node: ast.AST) -> str:
+    """``state.draft`` for ``state.draft`` and for ``state["draft"]``."""
+    parts: list[str] = []
+    for _ in range(6):
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            parts.append(node.slice.value)
+            node = node.value
+        else:
+            break
+    return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else ""
+
+
+def names_used(node: ast.AST) -> set[str]:
+    """The names in an expression with the part that is read: ``state.draft``, not only ``state``."""
+    out: set[str] = set()
+    pending = [node]
+    for _ in range(_MAX_NODES):
+        if not pending:
+            break
+        inner = pending.pop()
+        name = _dotted(inner)
+        if name:
+            out.add(name)
+        else:
+            pending += ast.iter_child_nodes(inner)
+    return out - {"self", "cls"}
+
+
+class Held:
+    """Which names hold whose answer. ``state["draft"]`` holds one without ``state["question"]`` doing so."""
+
+    def __init__(self) -> None:
+        self._own: dict[str, set[str]] = {}
+        self._inside: dict[str, set[str]] = {}
+
+    def add(self, name: str, whose: set[str]) -> bool:
+        before = len(self._own.get(name, ()))
+        self._own.setdefault(name, set()).update(whose)
+        parts = name.split(".")
+        for end in range(1, len(parts)):
+            self._inside.setdefault(".".join(parts[:end]), set()).update(whose)
+        return len(self._own[name]) > before
+
+    def of(self, names: set[str]) -> set[str]:
+        """Whose answer is in any of ``names``: held by it, by what it is a part of, or by a part of it."""
+        found: set[str] = set()
+        for name in names:
+            parts = name.split(".")
+            found.update(*(self._own.get(".".join(parts[:end]), ()) for end in range(1, len(parts) + 1)), self._inside.get(name, ()))
+        return found
+
+    def __bool__(self) -> bool:
+        return bool(self._own)
+
+
+def holders(nodes: list[ast.AST], sources: dict[int, str]) -> Held:
+    """``sources``: the id of a call → whose answer it returns."""
     steps = []
     for node in nodes:
         for target, value in bound_in(node):
             direct = {sources[id(n)] for n in walk(value) if id(n) in sources}
             steps.append((names_used(target), names_used(value), direct))
-    held: dict[str, set[str]] = {}
+    held = Held()
     for _ in range(3):
-        before = sum(map(len, held.values()))
+        changed = False
         for names, used, direct in steps:
-            whose = direct.union(*(held.get(name, ()) for name in used))
+            whose = direct | held.of(used)
             for name in names if whose else ():
-                held.setdefault(name, set()).update(whose)
-        if sum(map(len, held.values())) == before:
+                changed = held.add(name, whose) or changed
+        if not changed:
             break
     return held
 
@@ -166,7 +224,7 @@ def handed_on(nodes: list[ast.AST], runs: list[tuple[ast.Call, str]]) -> list[tu
     for call, receiver in runs:
         given = [*call.args, *(k.value for k in call.keywords)]
         whose = {sources[id(n)] for g in given for n in walk(g) if id(n) in sources and n is not call}
-        whose = whose.union(*(held.get(name, ()) for g in given for name in names_used(g))) - {receiver}
+        whose = (whose | held.of({name for g in given for name in names_used(g)})) - {receiver}
         out += [(call, giver, receiver) for giver in sorted(whose)]
     return out
 
@@ -315,6 +373,6 @@ def counted_rounds(ctx: AnalyzerContext) -> tuple[str, str] | None:
 
 
 __all__ = [
-    "agent_names", "agents_run", "bound_in", "counted_rounds", "functions_of", "handed_on", "holders", "names_used", "python_agents_meet", "python_trees",
+    "agent_names", "agents_run", "bound_in", "counted_rounds", "functions_of", "handed_on", "holders", "names_used", "roots_used", "python_agents_meet", "python_trees",
     "ts_agents_meet", "walk",
 ]

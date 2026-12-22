@@ -10,20 +10,22 @@ import re
 from collections.abc import Iterator
 
 from scanner.analyzers._agent_path_model import Place, ways_in
+from scanner.analyzers._agent_paths_py import _ROUTES_RE
 from scanner.analyzers._agent_project_py import _ONLY_KEEPS_RE
 from scanner.analyzers._agent_project_ts import TYPES, Project, Site, Span, Unit, names_between
 from scanner.analyzers._model_access import _JS_MODEL_CALL_RE
 
 _WORTH_READING_RE = re.compile(
-    r"\b(?:generateText|streamText|generateObject|ToolNode|new\s+\w{0,40}Agent|\w{0,40}Agent\s*\.\s*create|create\w{0,30}Agent|claude-agent-sdk|claude-code"
+    r"\b(?:generateText|streamText|generateObject|ToolNode|\w{0,40}Agent|claude-agent-sdk|claude-code"
     r"|tool_calls|tool_use|toolUse|functionCalls?|function_call|callTool|toolRunner|runTools|getAgent)\b"
 )
 _AGENT_LIBRARY_RE = re.compile(
     r"(?:@openai/agents|@mastra/|@voltagent/|@google/adk|@strands-agents/|@langchain/|langchain|deepagents|beeai-framework|ai$|@ai-sdk/|llamaindex|@llamaindex/)"
 )
 _CLAUDE_SDK = frozenset({"@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-code"})
+_MAKER_NAME_RE = re.compile(r"\w{0,40}Agent|AgentExecutor|ToolNode|create\w{0,30}Agent")
 _MAKER_RE = re.compile(
-    rf"(?<![\w$.])(?:new\s+(\w{{0,40}}Agent|AgentExecutor|ToolNode)|(create\w{{0,30}}Agent)|(\w{{0,40}}Agent)\s*\.\s*create)\s*{TYPES}(\()"
+    rf"(?<![\w$.])(?:new\s+((?:[\w$]{{1,40}}\s*\.\s*)?[\w$]{{1,60}})|((?:[\w$]{{1,40}}\s*\.\s*)?[\w$]{{1,60}}))\s*{TYPES}(\()"
 )
 _SDK_CALL_RE = re.compile(rf"(?<![\w$])(?:generateText|streamText)\s*{TYPES}(\()|\.\s*(?:toolRunner|runTools)\s*{TYPES}(\()")
 _ASKS_RE = re.compile(rf"(?:{_JS_MODEL_CALL_RE.pattern}|\.\s*createChatCompletion\s*\()")
@@ -32,7 +34,7 @@ _RUNS_IT_RE = re.compile(
     r"(?<![\w$.])((?:this\s*\.\s*)?[A-Za-z_$][\w$]{0,60})\s*\.\s*(?:generate|stream|invoke|run|generateText|streamText|generateLegacy|streamLegacy|call)"
     rf"\s*{TYPES}(\()"
 )
-_RUN_FUNCTION_RE = re.compile(rf"(?<![\w$.])(?:run|query)\s*{TYPES}(\()")
+_RUN_FUNCTION_RE = re.compile(rf"(?<![\w$])(?:run|query)\s*{TYPES}(\()")
 _REGISTRY_RE = re.compile(r"\bgetAgent(?:ById)?\s*\(\s*['\"`]([\w$-]{1,60})['\"`]")
 _NAMES_A_TOOL_RE = re.compile(r"\b(?:tool_calls|tool_use|toolUse|toolCalls|functionCalls?|function_call|callTool)\b")
 _X = r"[\w$.?!]{1,80}"
@@ -48,11 +50,6 @@ _RUNS_TEXT_RE = re.compile(
     r"|\[\s*([A-Za-z_$][\w$]{0,60})\s*(?:\.\s*[\w$]{1,60}\s*)?\]\s*\("
 )
 _BRANCH_RE = re.compile(r"\b(switch|if)\s*\(\s*([A-Za-z_$][\w$]{0,60})\s*(?:\.\s*([\w$]{1,60})\s*)?(?:\)|===?\s*['\"`])")
-# What an answer is made of. `switch (part.type)` reads it, `switch (plan.action)` obeys it.
-_SHAPE_RE = re.compile(
-    r"(?!.*(?:action|intent|command|route|next|decision|tool|operation))"
-    r"(?:.*_)?(?:type|kind|role|status|reason|event|object|level|language|lang|format|mode|state|index|id)|.*(?:Type|Kind|Reason|Status|State|Id)",
-)
 _FORCED_RE = re.compile(r"\{[^{}]{0,200}\b(?:name|toolName|function)\s*:")
 _NOTHING_RE = re.compile(r"\{\s*\}|\[\s*\]|undefined|null")
 _TEXT_FIELDS = ("messages", "uiMessages", "prompt", "input", "contents", "system", "instructions", "message")
@@ -70,6 +67,7 @@ class Finder:
         self.open: list[Place] = []
         self._run: set[Span] = set()  # makers that some code runs
         self._below: set[Span] = set()  # makers that another agent hands over to
+        self._maker_names_of: dict[str, set[str]] = {}
         self._unclear: list[tuple[Unit, Place]] = []  # options that were not found may name tools
 
     def find(self) -> None:
@@ -80,20 +78,19 @@ class Finder:
         loose = [*self._unclear, *(place for path in worth for place in self._read_loops(path))]
         makers = [maker for path in worth for maker in self._makers(path)]
         for path in contents if makers else ():
-            if path in worth or _RUNS_IT_RE.search(contents[path]) or "run(" in contents[path] or _SERVES_RE.search(contents[path]):
+            if path in worth or _RUNS_IT_RE.search(contents[path]) or "run" in contents[path] or _SERVES_RE.search(contents[path]):
                 self._read_runs(path)
         for maker in makers:
             self.known.add(maker.path)
             for key, value in self._object(maker).items():
                 if key in ("handoffs", "agents", "subAgents", "tools"):
                     for behind in self.project.follow([value], 1)[1:]:
-                        other = self._maker_in(behind)
+                        other = self.maker_in(behind)
                         if other and other != maker:
                             self._below.add(other)
         for maker in makers:
             if maker not in self._run | self._below:
-                unit = Unit(maker.path, None, self.project.line(maker))
-                self.sites.append(self._site(unit, maker, [], maker, "agent"))
+                self.sites.append(self.agent_at(maker))
         explained = {id(site.unit) for site in self.sites}
         first: dict[str, Place] = {}
         for unit, place in loose:
@@ -147,6 +144,10 @@ class Finder:
             agent = (unit.path, id(unit), "|".join(" ".join(self.project.code(tool).split())[:400] for tool in tools))
         return Site(unit, call, given, made, tools, kind, agent)
 
+    def agent_at(self, maker: Span) -> Site:
+        """An agent that is made but not run by itself."""
+        return self._site(Unit(maker.path, None, self.project.line(maker)), maker, [], maker, "agent")
+
     def _call(self, path: str, opener: int) -> Span:
         return Span(path, opener, self.project.get(path).file.close(opener))
 
@@ -163,7 +164,7 @@ class Finder:
                 self.known.add(path)
             elif arguments and self._tools(fields):
                 self.sites.append(self._site(unit, call, self._given(Span(path, *arguments[0])), call))
-            elif "..." in fields:
+            elif "..." in fields and not self._callers_give_no_tools(unit, fields["..."]):
                 self._unclear.append((unit, Place(path, project.line(call))))
         if project.library_of(path, "query") in _CLAUDE_SDK:
             for match in _first(_RUN_FUNCTION_RE.finditer(source.code)):
@@ -171,6 +172,18 @@ class Finder:
                 arguments = source.arguments(call.start)
                 if source.code.startswith("query", match.start()) and arguments:
                     self.sites.append(self._site(project.unit_at(path, call.start), call, self._given(Span(path, *arguments[0])), call, "claude"))
+
+    def _callers_give_no_tools(self, unit: Unit, options: Span) -> bool:
+        """``gen(opts)`` passes its options on: every caller has to be seen, and none may name tools."""
+        name = self.project.code(options).strip()
+        position = next((n for n, names in enumerate(unit.function.params) if name in names), -1) if unit.function else -1
+        calls = self.project.callers(unit) if position >= 0 else []
+        for _caller, call in calls:
+            arguments = self.project.get(call.path).arguments(call.start)
+            fields = self.project.fields_of(Span(call.path, *arguments[position])) if len(arguments) > position else {}
+            if not fields or "..." in fields or self._tools(fields):
+                return False
+        return bool(calls)
 
     # ── Loops written by hand ──
 
@@ -242,7 +255,7 @@ class Finder:
                 return
         branches = [
             m for m in _BRANCH_RE.finditer(source.code, body.start, body.end)
-            if m.group(2) in held and not _SHAPE_RE.fullmatch(m.group(3) or m.group(2)) and (m.group(1) == "switch" or not m.group(0).endswith(")"))
+            if m.group(2) in held and _ROUTES_RE.search(m.group(3) or m.group(2)) and (m.group(1) == "switch" or not m.group(0).endswith(")"))
         ]
         if len(branches) > 1 or any(m.group(1) == "switch" for m in branches):
             loose.append((unit, Place(unit.path, source.line_of(branches[0].start()))))
@@ -251,31 +264,47 @@ class Finder:
 
     def _makers(self, path: str) -> Iterator[Span]:
         """``new Agent({...})`` of an agent library: the span of its arguments."""
-        for match in _first(_MAKER_RE.finditer(self.project.get(path).code)):
-            if self._is_library(path, match):
-                yield self._call(path, match.start(4))
+        yield from self._made_between(path, 0, len(self.project.get(path).code))
 
-    def _is_library(self, path: str, match: re.Match[str]) -> bool:
-        name = match.group(1) or match.group(2) or match.group(3)
-        return bool(_AGENT_LIBRARY_RE.match(self.project.library_of(path, name)))
+    def _made_between(self, path: str, start: int, end: int) -> Iterator[Span]:
+        source = self.project.get(path)
+        names = self._maker_names(path)
+        for match in _MAKER_RE.finditer(source.code, start, end) if names else ():
+            name = "".join((match.group(1) or match.group(2)).split())
+            if name in names or (match.group(2) and name.endswith(".create") and name[:-7] in names):
+                yield self._call(path, match.start(3))
 
-    def _maker_in(self, span: Span, hops: int = 0) -> Span | None:
+    def _maker_names(self, path: str) -> set[str]:
+        """What this file calls the agents of a library: ``Agent``, ``OAgent`` for an alias, ``agents.Agent`` for a namespace."""
+        if path not in self._maker_names_of:
+            source, names = self.project.get(path), set()
+            for local in source.imports:
+                library, original = self.project.origin(path, local)
+                if _AGENT_LIBRARY_RE.match(library):
+                    if _MAKER_NAME_RE.fullmatch(original):
+                        names.add(local)
+                    elif original == "*":
+                        names |= {f"{local}.{m}" for m in set(re.findall(rf"\b{re.escape(local)}\s*\.\s*([\w$]{{1,60}})", source.code)) if _MAKER_NAME_RE.fullmatch(m)}
+            self._maker_names_of[path] = names
+        return self._maker_names_of[path]
+
+    def maker_in(self, span: Span, hops: int = 0) -> Span | None:
         """The agent a value holds: ``new Agent(...)``, ``mastra.getAgent('x')``, ``buildAgent()``."""
         source = self.project.get(span.path)
-        for match in _MAKER_RE.finditer(source.code, span.start, min(span.end, span.start + 4_000)):
-            if self._is_library(span.path, match):
-                return self._call(span.path, match.start(4))
+        made = next(self._made_between(span.path, span.start, min(span.end, span.start + 4_000)), None)
+        if made:
+            return made
         registered = _REGISTRY_RE.search(source.text, span.start, min(span.end, span.start + 400))
         for path, content in self.project.contents.items() if registered else ():
-            if registered and registered.group(1) in content and _MAKER_RE.search(content):
+            if registered and registered.group(1) in content:
                 for value in self.project.value_of(path, registered.group(1)):
-                    found = self._maker_in(value, 3)
+                    found = self.maker_in(value, 3)
                     if found:
                         return found
         if hops < 3 and span.end - span.start < 1_500:  # `const agent = buildAgent(env)`, `const app = graph.compile()`
             for name, at in self.project.names_in(span)[:12 if hops else 4]:
                 for value in self.project.value_of(span.path, name, at):
-                    found = self._maker_in(value, hops + 1)
+                    found = self.maker_in(value, hops + 1)
                     if found:
                         return found
         return None
@@ -286,11 +315,13 @@ class Finder:
         found: list[tuple[int, str, int, int]] = []  # call, name, where the name is, argument with the text
         for match in _RUNS_IT_RE.finditer(source.code):
             found.append((match.start(2), re.sub(r"^this\s*\.\s*", "", match.group(1)), match.start(1), 0))
-        for match in _RUN_FUNCTION_RE.finditer(source.code):
-            arguments = source.arguments(match.start(1))
-            name = source.code[slice(*arguments[0])].strip() if arguments else ""
-            if re.fullmatch(r"[A-Za-z_$][\w$]{0,60}", name):
-                found.append((match.start(1), name, arguments[0][0], 1))
+        aliases = [local for local in source.imports if local not in ("run", "query") and project.origin(path, local)[1] == "run"]
+        openers = [match.start(1) for match in _RUN_FUNCTION_RE.finditer(source.code)]  # `run(bot, q)`, `runner.run(bot, q)`
+        for opener in [*openers, *(at for local in aliases for at in source.calls.get(local, []))]:
+            arguments = source.arguments(opener)
+            word = re.fullmatch(r"\s*(?:this\s*\.\s*)?([A-Za-z_$][\w$]{0,60})\s*", source.code[slice(*arguments[0])]) if arguments else None
+            if word:
+                found.append((opener, word.group(1), arguments[0][0], 1))
         for match in _SERVES_RE.finditer(source.code):
             fields = self._object(self._call(path, match.start(1)))
             if "agent" in fields:
@@ -299,7 +330,8 @@ class Finder:
         for opener, name, at, number in found[:_MAX_SITES * 4]:
             key = f"{name}@{id(project.unit_at(path, at))}"
             if key not in makers:
-                makers[key] = next((m for value in project.value_of(path, name, at) if (m := self._maker_in(value))), None)
+                values = project.value_of(path, name, at) or project.injected(path, name)
+                makers[key] = next((m for value in values if (m := self.maker_in(value))), None)
             maker = makers[key]
             if maker is None:
                 continue

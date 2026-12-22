@@ -34,7 +34,8 @@ _GRAPH_RE = re.compile(r"^\s*(?:from|import)\s+langgraph|@langchain/langgraph")
 _GRAPH_DECIDES_RE = re.compile(r"add_conditional_edges|addConditionalEdges|\bCommand\s*\(|ToolNode|bind_?[tT]ools")
 # `from agents import function_tool`: a tool, not an agent.
 _ONLY_TOOLS_RE = re.compile(r"\bimport\s*[({]?\s*(?:type\s+)?(?:(?:function_tool|tool|RunContext\w*|ToolCallItem|createTool|z|BaseTool|Task|\w*Saver|\w*Session|\w*Hooks|\w*Result|\w*Error)\b\s*,?\s*)+[)}]?\s*(?:from\b.*)?$")
-_MADE_RE = re.compile(r"\b\w{0,40}Agent\w{0,20}\s*[(<]|\bStateGraph\b|\bquery\s*\(|\bcreate\w{0,30}[aA]gent\b|\bbeta\.threads\b|\bCrew\s*\(")
+# What the readers do not follow in files they can read.
+_UNKNOWN_SHAPE_RE = re.compile(r"\bStateGraph\b|\bbeta\s*\.\s*(?:threads|assistants)\b")
 _REQUESTS_TOOL_RE = re.compile(r"tool_?calls|tool_?use|function_?call", re.IGNORECASE)
 # `run(b.Name, b.Input)`, `handlers[call.name]`, `switch call.Function.Name`
 _STARTS_IT_RE = re.compile(r"\.name\s*,\s*&?[\w.]{0,60}\.(?:input|arguments|args)\b|\[\s*[\w.]{1,60}\.name\s*\]|\b(?:switch|match|when|case)\b[^\n]{0,60}\.name\b", re.IGNORECASE)
@@ -88,7 +89,7 @@ def _not_followed(ctx: AnalyzerContext, readings: list[Reading], model_files: fr
         if _GRAPH_RE.search(line) and not graphs:
             continue  # a fixed sequence of steps: no model output picks the next one
         readable = path.lower().endswith(JS_EXTENSIONS) or (path.lower().endswith(".py") and _cached_ast(ctx, path, content) is not None)
-        if readable and not _MADE_RE.search(content):
+        if readable and not _UNKNOWN_SHAPE_RE.search(content):
             continue
         found[path] = Place(path, _line_of(content, line))
     for path in sorted(model_files):  # a language that is not read

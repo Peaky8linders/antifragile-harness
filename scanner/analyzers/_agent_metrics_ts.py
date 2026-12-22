@@ -68,6 +68,7 @@ _WRITES_RE = re.compile(r"\b(?:writeFile|writeFileSync|appendFile|exec|execSync|
 _CHANGES_FILES_RE = re.compile(r"write|edit|patch|createFile|saveFile|shell|bash|exec|runCommand|terminal", re.IGNORECASE)
 _TOOL_NAME_RE = re.compile(r"\bname\s*:\s*['\"`]([^'\"`\n]{1,80})['\"`]")
 _AS_TOOL_RE = re.compile(r"\.\s*asTool\s*\(")
+_RETURNS_RE = re.compile(r"=>\s*\(?\s*\{(?=\s*(?:\}|\.\.\.|['\"\w$]+\s*[:,(}]))|\breturn\s*\(?\s*\{")
 _NOTHING_RE = re.compile(r"\{\s*\}|\[\s*\]|undefined|null")
 _OTHERS_KEYS = ("handoffs", "agents", "subAgents")
 _MAX_READ = 100  # paths read per language; the rest is counted
@@ -85,6 +86,7 @@ class Agent:
             self.fields.update(project.fields_of(self.fields[key]) if key in self.fields else {})
         self.tool_code = [s for s in project.follow(site.tools, 3) if not s.holds(site.call)]
         self.tools = self._tool_names()
+        self.family: list[Agent] = []  # agents it hands work to: their tools and servers are on the same path
 
     def _tool_names(self) -> list[str]:
         names: list[str] = []
@@ -114,13 +116,23 @@ class Agent:
                     elif source.code[start:end].lstrip().startswith("..."):
                         take(Span(span.path, start + source.code[start:end].index("...") + 3, end), depth + 1)
             else:
-                name = re.match(r"([A-Za-z_$][\w$]{0,60})\s*$", source.code[lead:span.end])
+                name = re.match(r"(?:await\s+)?([A-Za-z_$][\w$]{0,60})\s*(\(|$)", source.code[lead:span.end])
                 for behind in self.project.value_of(span.path, name.group(1), lead)[:2] if name else ():
-                    take(behind, depth + 1)
+                    returned = _RETURNS_RE.search(source.code if behind.path == span.path else self.project.get(behind.path).code, behind.start, behind.end)
+                    if name and name.group(2) == "(" and returned:  # `tools: buildTools(session)`
+                        take(Span(behind.path, returned.end() - 1, behind.end), depth + 1)
+                    elif name and name.group(2) != "(":
+                        take(behind, depth + 1)
 
         for span in self.site.tools:
             take(span)
         return sorted({label(name, "a tool") for name in names})
+
+    def linked(self, finder: Finder) -> list[Span]:
+        """The agents it hands over to or has as a tool."""
+        values = [self.fields[key] for key in (*_OTHERS_KEYS, "tools") if key in self.fields]
+        behind = [span for value in values for span in self.project.follow([value], 1)]
+        return [made for span in behind if (made := finder.maker_in(span)) and made != self.site.made]
 
     def picks_what_runs(self) -> bool:
         """An agent object without tools or other agents only writes text."""
@@ -136,14 +148,19 @@ class _Reader:
         self.project, self.flow, self.agent, self.site, self.chain = flow.project, flow, agent, agent.site, chain
         self.sites, self.receives = sites, receives
         self.on_path = list({id(unit): unit for unit, _call in chain}.values())
-        others = [s for s in sites if s.agent != self.site.agent and s.call != self.site.call] if len(sites) < 200 else []
+        everyone = [agent, *agent.family]
+        ours = {one.site.agent for one in everyone}
+        self.tools = sorted({tool for one in everyone for tool in one.tools})
+        self.tool_code = [span for one in everyone for span in one.tool_code]
+        self.tool_values = [span for one in everyone for span in one.site.tools]
+        others = [s for s in sites if s.agent not in ours and s.call != self.site.call] if len(sites) < 200 else []
         bodies = [unit.body for unit in self.on_path if unit.body]
-        mine = [self.site.made, self.site.call, *agent.tool_code]
+        mine = [*(span for one in everyone for span in (one.site.made, one.site.call)), *self.tool_code]
         self.foreign = tuple(dict.fromkeys(
             span for s in others for span in (s.made, s.call) if not any(own.holds(span) or span.holds(own) for own in mine)
         ))
         self.bodies = bodies
-        self.code = self.project.follow([self.site.call, self.site.made, *bodies, *agent.tool_code], 4, self.foreign)
+        self.code = self.project.follow([self.site.call, *(one.site.made for one in everyone), *bodies, *self.tool_code], 4, self.foreign)
         self.text = flow.reaching(self.site, chain)
 
     def _find(self, pattern: re.Pattern[str], spans: list[Span], strings: bool = False) -> tuple[re.Match[str], Span] | None:
@@ -167,16 +184,16 @@ class _Reader:
         checks = self._checks()
         if checks:
             return ask(gate(checks))
-        tool = next((t for span in self.agent.tool_code if (t := self.flow.fetch_in(span))), None)
-        web = self._find(_WEB_TOOL_RE, self.site.tools, strings=self.site.kind == "claude") if tool is None else None
+        tool = next((t for span in self.tool_code if (t := self.flow.fetch_in(span))), None)
+        web = self._find(_WEB_TOOL_RE, self.tool_values, strings=self.site.kind == "claude") if tool is None else None
         if web:
             match, span = web
             tool = Text("I", span.path, self._line(span.path, match.start()), f"what `{label(match.group(1), 'a tool')}` finds on the web")
-        return control(self.text, tool, bool(self._find(_APPROVAL_RE, [self.site.call, self.site.made, *self.agent.tool_code])))
+        return control(self.text, tool, bool(self._find(_APPROVAL_RE, [self.site.call, self.site.made, *self.tool_code])))
 
     def _checks(self) -> str:
         found = []
-        setting = self._find(_CHECK_SETTING_RE, [self.site.call, self.site.made, *self.agent.tool_code])
+        setting = self._find(_CHECK_SETTING_RE, [self.site.call, self.site.made, *self.tool_code])
         if setting:
             found.append(setting[0].group(1))
         body = self.site.unit.body
@@ -203,7 +220,7 @@ class _Reader:
         stored = self._find(STORES_HISTORY_RE, self.bodies) if self.text and self.text.loaded else None
         if stored:
             return self._evidence("C", STORES_HISTORY, stored)
-        notes = memory_tools(self.agent.tools)
+        notes = memory_tools(self.tools)
         if notes:
             return notes
         if self.text and self.text.history:
@@ -225,10 +242,10 @@ class _Reader:
         as_tool = self._find(_AS_TOOL_RE, self.site.tools)
         if as_tool:
             return self._evidence("C", AGENT_AS_TOOL, as_tool)
-        for span in self.agent.tool_code:
+        for span in self.tool_code:
             for other in self.sites:
                 if other.agent != self.site.agent and span.holds(other.call):
-                    name = next((t for t in self.agent.tools if any(v == span for v in self.project.value_of(self.site.made.path, t))), "")
+                    name = next((t for t in self.tools if any(v == span for v in self.project.value_of(self.site.made.path, t))), "")
                     return Evidence("C", starts_another(name) if name else AGENT_AS_TOOL, span.path, self.project.line(other.call))
         for unit in self.on_path:
             passed = next((to for giver, to in self.receives.get(id(unit), []) if giver.agent == self.site.agent), None)
@@ -239,9 +256,9 @@ class _Reader:
     # ── RH ──
 
     def rh(self) -> Evidence:
-        writers = {t for t in self.agent.tools if _CHANGES_FILES_RE.search(t)}
-        if not writers and self._find(_WRITES_RE, self.agent.tool_code):
-            writers = set(self.agent.tools[:3])
+        writers = {t for t in self.tools if _CHANGES_FILES_RE.search(t)}
+        if not writers and self._find(_WRITES_RE, self.tool_code):
+            writers = set(self.tools[:3])
         for span in self.code if writers else ():
             source = self.project.get(span.path)
             for match in _TEST_RUN_RE.finditer(source.text, span.start, span.end):
@@ -281,7 +298,7 @@ class _Reader:
                 questions.append(set_elsewhere(name))
         if questions:
             return ask(questions[0])
-        return ask(limits(listed(self.agent.tools[:3]) if self.agent.tools else "its tools"))
+        return ask(limits(listed(self.tools[:3]) if self.tools else "its tools"))
 
 
 def _opening(code: str, at: int) -> int:
@@ -318,6 +335,31 @@ def _handed_on(project: Project, unit: Unit, sites: list[Site]) -> list[tuple[Si
     return out
 
 
+def _connect(project: Project, finder: Finder, agents: dict[tuple, Agent], receives: dict[int, list[tuple[Site, Site]]]) -> None:
+    """Gives each agent the agents its work reaches."""
+    handed: dict[tuple, list[tuple]] = {}
+    for pairs in receives.values():
+        for giver, to in pairs:
+            handed.setdefault(giver.agent, []).append(to.agent)
+    direct: dict[tuple, list[Agent]] = {}
+    for first in list(agents.values()):
+        known, edge = {first.site.agent}, [first]
+        while edge and len(first.family) < 12:
+            one = edge.pop(0)
+            if one.site.agent not in direct:
+                direct[one.site.agent] = [agents[who] for who in handed.get(one.site.agent, []) if who in agents]
+                for made in one.linked(finder) if one.site.kind == "agent" else ():
+                    site = finder.agent_at(made)
+                    if site.agent not in agents:
+                        agents[site.agent] = Agent(project, site)
+                    direct[one.site.agent].append(agents[site.agent])
+            for other in direct[one.site.agent]:
+                if other.site.agent not in known:
+                    known.add(other.site.agent)
+                    first.family.append(other)
+                    edge.append(other)
+
+
 def read_typescript(ctx: AnalyzerContext, model_files: frozenset[str]) -> Reading:
     """One path per way in and agent. An agent that only another agent starts belongs to that path."""
     project = Project(ctx)
@@ -337,6 +379,7 @@ def read_typescript(ctx: AnalyzerContext, model_files: frozenset[str]) -> Readin
         by_unit.setdefault(id(site.unit), []).append(site)
     receives = {id(sites[0].unit): _handed_on(project, sites[0].unit, sites[:40]) for sites in by_unit.values()}
 
+    _connect(project, finder, agents, receives)
     chains: dict[int, list[list[tuple[Unit, Span]]]] = {}
     ways_to: dict[tuple[str, str, tuple], tuple[Site, list[tuple[Unit, Span]]]] = {}
     for site in acting:
@@ -362,8 +405,10 @@ def read_typescript(ctx: AnalyzerContext, model_files: frozenset[str]) -> Readin
         entered.add((path, name))
         reader = _Reader(flow, agents[who], chain, acting, receives)
         paths.append(AgentPath(
-            path_id=path_id(path, name), entry=name, file_path=path, line=chain[0][0].line, tools=reader.agent.tools[:12],
+            path_id=path_id(path, name), entry=name, file_path=path, line=chain[0][0].line, tools=reader.tools[:12],
             metrics={"LC": reader.lc(), "CP": reader.cp(), "AP": reader.ap(), "RH": reader.rh(), "ES": reader.es()},
             agent=(site.call.path, project.line(site.call)),
         ))
-    return Reading(paths, max(0, len(ordered) - skipped - len(paths)), finder.open, finder.known)
+    followed = {place for site, chain in ways_to.values() for place in (site.made.path, site.call.path, *(unit.path for unit, _call in chain))}
+    followed |= {place for site in finder.sites for place in (site.made.path, site.call.path)}
+    return Reading(paths, max(0, len(ordered) - skipped - len(paths)), finder.open, finder.known | followed)
