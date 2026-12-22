@@ -55,7 +55,8 @@ _ROUTED_RE = re.compile(r"(?<![\w$])[\w$]{1,40}\s*\.\s*(get|post|put|patch|delet
 _ROUTE_OBJECT_RE = re.compile(r"\.\s*route\s*\(\s*(\{)")
 _EVENT_RE = re.compile(
     r"(?:\b(?:app|bot|slack|slackApp)\s*\.\s*(?:message|event|command|hears|action)"
-    r"|\b[\w$]{1,40}\s*\.\s*on\s*\(\s*['\"](?:message\w{0,20}|text|chat\w{0,20}|app_mention|interactionCreate)['\"]\s*,|\.\s*(?:mutation|query|subscription))\s*(\(?)"
+    r"|\b[\w$]{1,40}\s*\.\s*on\s*\(\s*['\"](?:message\w{0,20}|text|chat\w{0,20}|app_mention|interactionCreate)['\"]\s*,"
+    r"|\b[\w$]{1,40}\s*\.\s*on\s*\(\s*Events\s*\.\s*(?:Message|Interaction)Create\s*,|\.\s*(?:mutation|query|subscription))\s*(\(?)"
 )
 _DECORATORS = r"(?:@\w{1,40}(?:\([^()]{0,200}\))?\s*)"
 _NEST_RE = re.compile(

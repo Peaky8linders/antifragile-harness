@@ -49,6 +49,7 @@ from scanner.analyzers._base import AnalyzerContext
 _WEB_TOOL_RE = re.compile(
     r"\b(web_?[sS]earch\w{0,30}|google_?[sS]earch\w{0,20}|web_?[fF]etch\w{0,30}|WebSearch|WebFetch|urlContext|tavily\w{0,30}|Tavily\w{0,30}|firecrawl\w{0,30}|exaSearch)\b"
 )
+_HOSTED_WEB_RE = re.compile(r"\btype\s*:\s*['\"`](web_(?:search|fetch)\w{0,30})['\"`]")
 _KEEPS_RE = re.compile(
     r"\bnew\s+(MemoryClient|ZepClient|Memory|LibSQLStore|PostgresStore|UpstashStore|RedisStore|SqliteSaver|PostgresSaver|RedisSaver|MongoDBSaver)\s*\("
     r"|\b(SqliteSaver|PostgresSaver|RedisSaver|MongoDBSaver)\s*\.\s*from\w{2,20}\s*\("
@@ -185,7 +186,10 @@ class _Reader:
         if checks:
             return ask(gate(checks))
         tool = next((t for span in self.tool_code if (t := self.flow.fetch_in(span))), None)
-        web = self._find(_WEB_TOOL_RE, self.tool_values, strings=self.site.kind == "claude") if tool is None else None
+        web = None
+        if tool is None:
+            web = self._find(_WEB_TOOL_RE, self.tool_values, strings=self.site.kind == "claude")
+            web = web or self._find(_HOSTED_WEB_RE, self.tool_values, strings=True)
         if web:
             match, span = web
             tool = Text("I", span.path, self._line(span.path, match.start()), f"what `{label(match.group(1), 'a tool')}` finds on the web")

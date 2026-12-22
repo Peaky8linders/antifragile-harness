@@ -234,6 +234,23 @@ ONE_PATH: dict[str, tuple[str, dict[str, str]]] = {
     "LC D: loop on own list": ("POST /refresh", {}),
     # the route next door has a method of the same name, and no agent
     "only one named: str.translate": ("translate()", {}),
+    # a third set, written after both reviews
+    "langgraph supervisor": ("POST /run", {"LC": "D", "AP": "C"}),
+    "claude agent sdk streaming in fastapi with mcp file": ("POST /ask", {"LC": "D"}),
+    "ai sdk generateText with stopWhen in a cron route": ("GET /api/cron", {}),
+    "langchain chain with bound tools and manual execution": ("POST /q", {"LC": "D"}),
+    "ollama tools": ("ask()", {}),
+    "text to sql": ("answer()", {}),
+    "ts text to sql": ("answer()", {}),
+    "discord js bot with agent": ("bot.js", {"LC": "D"}),
+    "openai agents realtime / voice in websocket": ("WEBSOCKET /ws", {}),
+    "vercel tool with MCP client http": ("POST /api/chat", {"LC": "D", "CP": "S"}),
+    "django ninja + pydantic ai": ("POST /ask", {"LC": "D"}),
+    "two unrelated services in one monorepo": ("nightly()", {}),
+    "agent persisted by postgres checkpointer context manager": ("POST /chat", {"LC": "D", "CP": "C"}),
+    "nextjs server action": ("ask()", {"LC": "D"}),
+    "anthropic web search hosted tool only": ("news()", {"LC": "I"}),
+    "ts hosted web search": ("news()", {"LC": "I"}),
     "only one named: form.validate": ("validate()", {}),
     "only one named: executor.submit": ("submit()", {}),
     "settled file hides loop": ("supportAgent()", {}),
@@ -353,7 +370,8 @@ NO_AGENT = [
     "ts stream reader", "own agents.py with ORM Agent", "plain chatbot streaming (no tools)", "RAG pipeline", "sentiment classifier with if",
     "json extraction then store by field", "ffmpeg on tts output", "embeddings and eval()", "torch model.eval with hf", "llm observability consumer",
     "pydantic ai extraction only", "langgraph pipeline without model decision", "tests of llm: evaluation harness", "ts plain chatbot useChat page",
-    "ts wrapper around streamText with options param", "ts eval harness switch",
+    "ts wrapper around streamText with options param", "ts eval harness switch", "instructor extraction",
+    "whisper + translate product, no agent", "an answer saved to the database",
 ]
 
 

@@ -47,6 +47,7 @@ _RUN_FIELDS = MODEL_FIELDS | {
 }
 _TOOL_FIELDS = ("tools", "functions", "plugins", "toolsets", "builtin_tools")
 _SETTINGS = ("config", "generation_config", "toolConfig", "tool_config")
+_HOSTED_RE = re.compile(r"(?:web_search|web_fetch|code_execution|code_interpreter|file_search|mcp$|google_search|url_context)")
 _SDK_LOOPS = frozenset({"tool_runner", "run_tools"})  # the SDK calls the model and the tools in turn
 # A conversation the provider keeps: the tools were named when it was set up.
 _SESSIONS = frozenset({
@@ -66,6 +67,8 @@ _ACTS_RE = re.compile(
 )
 HANDS_OVER_TO = frozenset({"handoffs", "sub_agents", "subagents", "managed_agents", "can_handoff_to"})
 _MAX_CALLS = 200
+
+_RUNS_SQL = frozenset({"execute", "executescript", "read_sql", "read_sql_query", "run_sql"})
 
 _ROUTES = frozenset({"post", "get", "put", "patch", "delete", "route", "websocket", "api_route", "api_view"})
 _BOT_EVENTS = frozenset({"event", "message", "message_handler", "on_message", "slash_command"})
@@ -132,13 +135,29 @@ def tools_given(project: Project, path: str, call: ast.Call) -> list[ast.expr]:
 
 def _asks_a_model(project: Project, unit: Unit) -> list[ast.Call]:
     """Calls that give a model text; the ones that also give it tools come first."""
-    with_tools = [c for c in unit.calls if tools_given(project, unit.path, c) and not project.makes_agent(unit.path, c)]
+    with_tools = [
+        c for c in unit.calls
+        if (tools_given(project, unit.path, c) or _has_tools_bound(project, unit.path, c)) and not project.makes_agent(unit.path, c)
+    ]
     known = set(map(id, with_tools))
     others = [
         c for c in unit.calls
         if id(c) not in known and last_of(_callee(c.func)) in _PY_MODEL_CALLS and any(k.arg is None or k.arg in MODEL_FIELDS for k in c.keywords)
     ]
     return [*with_tools, *others]
+
+
+def _has_tools_bound(project: Project, path: str, call: ast.Call) -> bool:
+    """LangChain: ``llm.invoke(messages)`` after ``llm = ChatOpenAI().bind_tools(tools)``."""
+    if last_of(_callee(call.func)) not in ("invoke", "ainvoke", "stream", "astream") or not isinstance(call.func, ast.Attribute):
+        return False
+    made = _setting(project, path, call.func.value)
+    return isinstance(made, ast.Call) and last_of(_callee(made.func)) == "bind_tools"
+
+
+def _run_by_the_provider(given: list[ast.expr]) -> bool:
+    """``tools=[{"type": "web_search_20250305"}]``: the provider runs the tool the model picks."""
+    return any(_HOSTED_RE.match(text) for value in given for text in strings_in(value))
 
 
 def _forced(project: Project, path: str, call: ast.Call) -> bool:
@@ -244,6 +263,8 @@ class Finder:
             last = last_of(_callee(call.func))
             if last in _SDK_LOOPS and tools_given(self.project, unit.path, call):
                 return Site(unit, call, _model_text(call))
+            if last in _PY_MODEL_CALLS and _run_by_the_provider(tools_given(self.project, unit.path, call)):
+                return Site(unit, call, _model_text(call))
             made = call
             if last.startswith("send_message") and isinstance(call.func, ast.Attribute):  # chat = client.chats.create(config=...)
                 behind = _setting(self.project, unit.path, call.func.value)
@@ -267,6 +288,8 @@ class Finder:
             first = call.args[0] if call.args else None
             if isinstance(call.func, ast.Subscript):
                 chosen: ast.expr | None = call.func.slice
+            elif last_of(name) in _RUNS_SQL:  # `db.execute(sql)`; what is only a value goes in a second argument
+                chosen = first if isinstance(first, (ast.Name, ast.Attribute, ast.Subscript)) else None
             elif name in ("exec", "eval", "os.system") or name.startswith("subprocess."):
                 chosen = first.elts[0] if isinstance(first, (ast.List, ast.Tuple)) and first.elts else first
             else:

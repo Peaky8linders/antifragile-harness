@@ -219,6 +219,8 @@ class Agent:
             name, kind = entry.get("name"), entry.get("type")
             if isinstance(name, ast.Constant):
                 self._add(str(name.value), where)
+                if isinstance(kind, ast.Constant) and _WEB_TOOLS_RE.fullmatch(str(kind.value)):  # {"type": "web_search_20250305", "name": "web_search"}
+                    self.ready_made.append(str(name.value))
             elif "function" in entry or "tools" in entry:
                 self._take(entry.get("function") or entry["tools"], where, depth + 1)
             elif isinstance(kind, ast.Constant):
@@ -280,7 +282,7 @@ class Agent:
         none_given = any(isinstance(v, (ast.List, ast.Tuple)) and not v.elts for v in [*maker.args, *(k.value for k in maker.keywords if k.arg == "tools")])
         if kind[:1].islower() or kind in ("AgentExecutor", "ReActAgent", "ToolCallingAgent", "ReAct"):  # create_sql_agent(...), Agent.from_tools(...)
             return not none_given
-        if kind not in AGENT_MAKERS:  # a class of the project built on an agent
+        if not kind or kind.startswith("class "):  # a class of the project built on an agent
             return True
         return any(k.arg is None or (k.arg in _ACTS_THROUGH and not _is_off(k.value)) for k in [*maker.keywords, *self.site.call.keywords])
 

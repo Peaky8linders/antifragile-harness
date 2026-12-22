@@ -33,7 +33,7 @@ ALWAYS_ACT = frozenset({"CodeAgent", "ClaudeSDKClient", "create_deep_agent", "Us
 _MAKERS = AGENT_MAKERS | TEAMS | ALWAYS_ACT | {"ReAct", "from_tools", "from_agent_and_tools"}
 _CREATES_RE = re.compile(r"create_\w{1,60}_agent")
 _WRAPS = frozenset({"compile", "with_config", "bind", "with_retry", "with_fallbacks", "configure"})
-_RUNNERS = frozenset({"Runner", "InMemoryRunner"})  # google.adk: `Runner(agent=root_agent)`
+_RUNNERS = frozenset({"Runner", "InMemoryRunner", "RealtimeRunner"})  # google.adk: `Runner(agent=root_agent)`
 # LangGraph's own tool loop: a compiled graph with a node that runs the tools the model named.
 _TOOL_GRAPH_RE = re.compile(r"\b(?:ToolNode|bind_tools)\s*\(")
 _PROPERTIES = frozenset({"property", "cached_property"})
@@ -473,11 +473,11 @@ class Project:
             name = called(call)
             own = self._class(path, last_of(name)) if last_of(name)[:1].isupper() else None
             if own:
-                self.kinds[id(call)] = own[1] if self._is_agent_class(*own) else ""
+                self.kinds[id(call)] = f"class {own[1]}" if self._is_agent_class(*own) else ""
             else:
                 module, original = self.origin(path, name) if name else ("", "")
                 last = last_of(original)
-                known = last in _MAKERS or bool(_CREATES_RE.fullmatch(last))
+                known = last in _MAKERS or bool(_CREATES_RE.fullmatch(last)) or (last[:1].isupper() and last.endswith("Agent"))
                 self.kinds[id(call)] = last if known and AGENT_LIBRARY_RE.match(module) else ""
         return self.kinds[id(call)]
 
@@ -565,7 +565,8 @@ class Project:
             return [(call, path)]
         last = last_of(_callee(call.func))
         if last in _RUNNERS and AGENT_LIBRARY_RE.match(self.origin(path, _callee(call.func))[0]):
-            return self.makers(path, keyword_of(call, "agent"), near, depth + 1)
+            given = keyword_of(call, "agent", "starting_agent") or (call.args[0] if call.args else None)
+            return self.makers(path, given, near, depth + 1)
         if last in _WRAPS and isinstance(call.func, ast.Attribute):
             inner = self.makers(path, call.func.value, near, depth + 1)
             if not inner and last == "compile" and self._is_tool_graph(path):

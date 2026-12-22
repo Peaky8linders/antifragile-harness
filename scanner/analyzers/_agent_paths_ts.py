@@ -46,10 +46,12 @@ _PICKS_RE = re.compile(
 _TAKES_NAME_RE = re.compile(r"\{[^{}]{0,80}\bname\b[^{}]{0,80}\}\s*=\s*[\w$]")
 _BY_NAME_RE = re.compile(r"\[\s*name\s*\]")
 _RUNS_TEXT_RE = re.compile(
-    r"(?<![\w$.])(?:exec|execSync|eval|spawn|spawnSync|execa|execaCommand|new\s+Function|vm\s*\.\s*run\w{0,30})\s*\(\s*([A-Za-z_$][\w$]{0,60})\s*(?:[.\[][^,()]{0,60})?[,)]"
+    r"(?:(?<![\w$.])(?:exec|execSync|eval|spawn|spawnSync|execa|execaCommand|new\s+Function|vm\s*\.\s*run\w{0,30})"
+    r"|\b(?:db|sql|pool|client|conn|connection|prisma|knex|database)\s*\.\s*(?:query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe|unsafe))\s*\(\s*([A-Za-z_$][\w$]{0,60})\s*(?:[.\[][^,()]{0,60})?[,)]"
     r"|\[\s*([A-Za-z_$][\w$]{0,60})\s*(?:\.\s*[\w$]{1,60}\s*)?\]\s*\("
 )
 _BRANCH_RE = re.compile(r"\b(switch|if)\s*\(\s*([A-Za-z_$][\w$]{0,60})\s*(?:\.\s*([\w$]{1,60})\s*)?(?:\)|===?\s*['\"`])")
+_HOSTED_RE = re.compile(r"\btype\s*:\s*['\"`](?:web_search|web_fetch|code_execution|code_interpreter|file_search|mcp|google_search|url_context)|\bgoogleSearch\b")
 _FORCED_RE = re.compile(r"\{[^{}]{0,200}\b(?:name|toolName|function)\s*:")
 _NOTHING_RE = re.compile(r"\{\s*\}|\[\s*\]|undefined|null")
 _TEXT_FIELDS = ("messages", "uiMessages", "prompt", "input", "contents", "system", "instructions", "message")
@@ -215,6 +217,8 @@ class Finder:
                 call = with_tools[0][0] if with_tools else calls[0]
                 self.sites.append(self._site(unit, call, given, call, "loop"))
                 parts_of_loops |= set(loops)
+            elif with_tools and not sdk and any(_HOSTED_RE.search(self.project.get(t.path).text, t.start, t.end) for _c, f in with_tools for t in self._tools(f)):
+                self.sites.append(self._site(unit, with_tools[0][0], given, with_tools[0][0]))  # the provider runs the tool the model picks
             elif with_tools and not sdk:
                 loose.append((unit, Place(path, project.line(with_tools[0][0]))))
             elif not sdk and unit.function:
