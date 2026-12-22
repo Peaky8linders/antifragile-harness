@@ -17,6 +17,7 @@ from scanner.analyzers._base import (
     search_code_files,
     search_files,
 )
+from scanner.analyzers._model_access import model_access
 from scanner.data.agentic_taxonomy import CompoundRiskType, ThreatCategory
 from scanner.data.role_obligations import (
     ROLE_DEPLOYER,
@@ -55,6 +56,55 @@ _AGENT_CHAIN_PATTERNS = [
     r"\bag2\b|\bopendevin\b|\bmetagpt\b",
 ]
 
+# The project runs an agent: an SDK made for that, or a tool's result going back to the
+# model. LangChain or Playwright alone show no agent.
+_RUNS_AN_AGENT = [
+    r"^\s*(from|import)\s+(claude_agent_sdk|google\.adk|strands|smolagents|pydantic_ai|agno|browser_use|langgraph\w*|"
+    r"langchain\.agents|crewai(?!_tools)\w*|autogen\w*|swarm|magentic\w*|ag2|metagpt|opendevin)\b",
+    r"^\s*from\s+agents\s+import\s+.*\b(Agent|Runner)\b",
+    r"""(from|require\()\s*['"](@openai/agents|@mastra/core|@anthropic-ai/claude-agent-sdk|@langchain/langgraph|@google/adk|crewai)\b""",
+    r"\b(create_react_agent|createReactAgent|initialize_agent|AgentExecutor|ToolLoopAgent|ChatCompletionAgent|FunctionAgent|ReActAgent)\s*\(",
+    r"\bstopWhen\s*:|\bstepCountIs\s*\(|\btool\(\s*\{",
+    r"""['"]?type['"]?\s*:\s*['"](tool_result|function_call_output)['"]|['"]?role['"]?\s*[:=]\s*['"]tool['"]|\bToolMessage\(|\bfunction_?response\s*[:=(]""",
+    r"\bmcp\.client\b|\bfrom\s+mcp\s+import\s+.*\bClientSession\b|\bStdioServerParameters\b",  # aiohttp has a ClientSession too
+    r"\bbeta\.threads\.(create|runs)",
+]
+# Or it starts the tool the model named, next to a model call. Handlers looked up by
+# name are common elsewhere, so both have to be in one file.
+_NAMES_A_TOOL_PATTERN = r"tool_calls|tool_use|function_?call"
+_STARTS_THE_TOOL_PATTERN = (
+    r"""\*\*\s*\w+(\.\w+)*\.(input|arguments|args)\b|\*\*\s*json\.loads\(|\[\s*\w+(\.\w+)*\.name\s*\]\s*\(|\.name\s*===?\s*['"]"""
+)
+# Agents that work together: a crew, a hand-over, a group chat, one agent as another's tool.
+_TOGETHER_PATTERNS = [
+    r"^\s*(from|import)\s+(crewai(?!_tools)\w*|autogen\w*|swarm|magentic\w*|ag2|metagpt|opendevin|a2a|"
+    r"langgraph_supervisor|langgraph_swarm)\b",
+    r"\b\w*GroupChat\w*\(|\b(launch_swarm|create_(supervisor|swarm))\(",
+    r"\b(handoffs|sub_?agents)\s*[=:]\s*(?!\[\s*\]|None\b|null\b|undefined\b|string\b|\w+\s*\[)\S",
+    r"\ballow_delegation\s*=\s*True",
+    r"agent\w*\.as_?tool\(|\.as_?tool\(\s*(\{\s*)?tool_?name",
+]
+# An MCP server offers tools to somebody else's agent. It has no loop of its own.
+_MCP_LINE_RE = re.compile(r"from\s+mcp\b|@mcp\.(server\.)?tool\b", re.IGNORECASE)
+
+# Titles the same gap can carry, the oldest first (see Finding.titles).
+_VALIDATION_TITLES = ("No inter-step validation in multi-agent system", "No check found between agent or chain steps")
+_LIMIT_TITLES = ("No cascade depth limit in multi-agent system", "No step limit found for the agent or chain")
+_LOOP_TITLES = ("Unbounded sub-agent invocation loop", "Agent or chain called in a loop without a limit")
+
+
+def _running_agent(ctx: AnalyzerContext) -> list[tuple[str, str]]:
+    """Where the code shows that a model's output picks what runs next."""
+    shown = [hit for pattern in _RUNS_AN_AGENT for hit in search_code_files(ctx, pattern)]
+    if shown:
+        return shown
+    names_a_tool = {path for path, _line in search_code_files(ctx, _NAMES_A_TOOL_PATTERN, mask_strings=False)}
+    if not names_a_tool:
+        return []
+    names_a_tool &= {use.path for use in model_access(ctx).uses}
+    return [hit for hit in search_code_files(ctx, _STARTS_THE_TOOL_PATTERN) if hit[0] in names_a_tool]
+
+
 _VALIDATION_GATE_PATTERNS = [
     r"validat(e|or|ion).*output|output.*validat",
     r"check.*result|result.*check|verify.*output",
@@ -92,14 +142,25 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
     for pattern in _AGENT_CHAIN_PATTERNS:
         agent_framework_files.extend(search_code_files(ctx, pattern))
 
+    running = _running_agent(ctx)
+    if not running and all(_MCP_LINE_RE.search(line) for _path, line in agent_framework_files):
+        agent_framework_files = []
     has_agent_chains = len(agent_framework_files) > 0
+    agents = "one" if running else ""
+    if (running or has_agent_chains) and any(search_code_files(ctx, pattern) for pattern in _TOGETHER_PATTERNS):
+        agents = "several"
+    several = agents == "several"
 
-    if agent_framework_files:
+    if has_agent_chains:
         evidence_files.add(agent_framework_files[0][0])
         findings.append(Finding(
             id="ac-agent-framework", category="agent_cascade",
-            title="Multi-agent or chain framework detected",
-            description="Project uses an agent/chain framework that enables multi-model orchestration.",
+            title="Multi-agent or chain framework detected" if several else "Agent framework or tool loop detected",
+            description=(
+                "Project uses an agent/chain framework that enables multi-model orchestration." if several
+                else "The project runs an agent: a model whose output selects what runs next." if running
+                else "The project uses an agent framework or tool calls."
+            ),
             file_path=agent_framework_files[0][0], confidence=0.9,
             compliance_impact="neutral",
             compliance_dimensions=["risk_mgmt", "decision_governance"],
@@ -133,7 +194,8 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
                 id="ac-missing-validation", category="agent_cascade",
                 title="Agent chains lack inter-step validation",
                 description=(
-                    "Multi-agent chains detected but no validation gates found in chain files. "
+                    f"{'Multi-agent chains' if several else 'An agent framework or tool calls were'} detected but no "
+                    f"validation gates found in {'chain files' if several else 'the same files'}. "
                     "Art. 15(4) requires resilience against errors propagating between components. "
                     "Add output validation between each agent step."
                 ),
@@ -146,9 +208,11 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
     elif has_agent_chains and not validation_matches:
         findings.append(Finding(
             id="ac-no-validation", category="agent_cascade",
-            title="No inter-step validation in multi-agent system",
+            title="No inter-step validation in multi-agent system" if several else "No check found between agent or chain steps",
+            titles=_VALIDATION_TITLES,
             description=(
-                "Multi-agent framework detected but NO validation gates found anywhere in the codebase. "
+                f"{'Multi-agent framework' if several else 'An agent framework or tool calls were'} detected but NO validation gates found "
+                "anywhere in the codebase. "
                 "This is a critical compliance gap: Art. 15(4) requires high-risk AI systems to be resilient "
                 "against errors or inconsistencies that may occur within the system or its environment. "
                 "Without validation between agent steps, errors cascade uncontrolled."
@@ -227,7 +291,7 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
                 title="Silent error swallowing in agent chain",
                 description=(
                     "Agent chain code silently swallows exceptions (except: pass/continue). "
-                    "In multi-agent systems, silent failures mask cascade errors that should "
+                    f"{'In multi-agent systems, silent' if several else 'Silent'} failures mask errors that should "
                     "trigger escalation or halt. Art. 9(4)(b) requires fail-closed behavior."
                 ),
                 file_path=swallowed_in_agents[0][0], confidence=0.8,
@@ -239,7 +303,7 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
 
     # 5. Check for cascade depth limits
     if has_agent_chains:
-        depth_limit = search_files(ctx, r"max.?(depth|steps|iterations|hops|recursion)|recursion.?limit")
+        depth_limit = search_files(ctx, r"max.?(depth|steps|iterations|hops|recursion|turns)|recursion.?limit|request_limit|stepCountIs")
         if depth_limit:
             findings.append(Finding(
                 id="ac-depth-limit", category="agent_cascade",
@@ -254,11 +318,17 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
         else:
             findings.append(Finding(
                 id="ac-no-depth-limit", category="agent_cascade",
-                title="No cascade depth limit in multi-agent system",
+                title="No cascade depth limit in multi-agent system" if several else "No step limit found for the agent or chain",
+                titles=_LIMIT_TITLES,
                 description=(
                     "Multi-agent chains detected without explicit depth/iteration limits. "
                     "Unbounded agent recursion can cause runaway cascades. "
                     "Add max_depth, max_steps, or recursion_limit controls."
+                ) if several else (
+                    "The project uses an agent framework or tool calls, and no limit on the number of steps was "
+                    "found. Where a model decides the next step, one wrong turn can repeat tool calls and model "
+                    "costs without end. Set a limit such as max_steps or max_turns, and stop or ask a person when "
+                    "it is reached."
                 ),
                 file_path=agent_framework_files[0][0], confidence=0.75,
                 compliance_impact="gap",
@@ -299,11 +369,12 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
                 if not re.search(r"max_(depth|steps|iterations|hops)|recursion_limit", content):
                     findings.append(Finding(
                         id="ac-unbounded-subagent-loop", category="agent_cascade",
-                        title="Unbounded sub-agent invocation loop",
+                        title="Unbounded sub-agent invocation loop" if several else "Agent or chain called in a loop without a limit",
+                        titles=_LOOP_TITLES,
                         description=(
-                            "Sub-agent invocation inside an unbounded loop (`while True:` or "
-                            "`while 1:`) with no depth/step limit in scope. Cascading-risk "
-                            "exemplar from §10.4: an error or bias in one sub-agent's output "
+                            f"{'Sub-agent invocation' if several else 'An agent or chain is called'} inside an unbounded "
+                            "loop (`while True:` or `while 1:`) with no depth/step limit in scope. Cascading-risk "
+                            f"exemplar from §10.4: an error or bias in one {'sub-agent' if several else 'step'}'s output "
                             "propagates without termination. Art. 9(2)(b) reasonably-foreseeable-"
                             "misuse analysis must scope unbounded recursion."
                         ),
@@ -326,10 +397,10 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
     # 8. Detect multi-agent swarms without inter-agent monitoring (emergent-risk axis)
     swarm_evidence = search_code_files(
         ctx,
-        r"^\s*(from|import)\s+(crewai\w*|autogen\w*|swarm|magentic\w*|agentops|semantic_kernel)\b"
+        r"^\s*(from|import)\s+(crewai(?!_tools)\w*|autogen\w*|swarm|magentic\w*|agentops|semantic_kernel)\b"
         r"|launch_swarm\(|\bGroupChat(Manager)?\(",
     )
-    if swarm_evidence:
+    if swarm_evidence and several:
         broker_policy = search_code_files(
             ctx,
             r"message.?policy|broker.?policy|inter.?agent.?monitor|cross.?agent.?audit|"
@@ -404,4 +475,5 @@ def analyze_agent_cascade(ctx: AnalyzerContext) -> AnalyzerResult:
         graph_node_type="cascade",
         graph_icon="🔗",
         connected_categories=["ai_frameworks", "human_oversight", "security_controls"],
+        metadata={"agents": agents},
     )

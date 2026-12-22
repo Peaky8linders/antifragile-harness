@@ -483,6 +483,12 @@ class _Advice(NamedTuple):
 # variables", a missing NetworkPolicy by "adding RBAC checks" and an
 # emotion-recognition notice by showing a chatbot banner. Every gap an
 # analyzer can raise has a row here; a test fails when one does not.
+_CHECK_EACH_STEP = _Advice(
+    "one agent step passes its output to the next without checking it.",
+    "Validate each step's output (a schema, allowed values or a guardrail check) before the next step uses it.",
+    "1-2 hours", "fix(agent): validate outputs between agent steps",
+    "An error or an injected instruction in one step is carried through the whole chain.",
+)
 _SPECIFIC_ADVICE: tuple[tuple[tuple[str, ...], _Advice], ...] = (
     # ── Art. 50 transparency: one duty per paragraph ──
     (("50(1)",), _Advice(
@@ -663,12 +669,8 @@ _SPECIFIC_ADVICE: tuple[tuple[tuple[str, ...], _Advice], ...] = (
         "15 min", "ci(security): run the security review on pull requests",
     )),
     # ── Agents ──
-    (("inter-step validation",), _Advice(
-        "one agent step passes its output to the next without checking it.",
-        "Validate each step's output (a schema, allowed values or a guardrail check) before the next step uses it.",
-        "1-2 hours", "fix(agent): validate outputs between agent steps",
-        "An error or an injected instruction in one step is carried through the whole chain.",
-    )),
+    (("inter-step validation",), _CHECK_EACH_STEP),
+    (("between agent or chain steps",), _CHECK_EACH_STEP),
     (("silent error swallowing",), _Advice(
         "agent code catches exceptions and carries on without recording them.",
         "Catch only the errors you expect; log the rest, then stop or escalate instead of `pass` or `continue`.",

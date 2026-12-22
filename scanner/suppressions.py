@@ -157,13 +157,14 @@ def apply_to_results(
         for finding in result.findings:
             rule = None
             if finding.compliance_impact == "gap":
-                rule = first_match(
-                    rules,
-                    title=finding.title,
-                    file_path=finding.file_path,
-                    dimensions=finding.compliance_dimensions,
-                    analyzer=finding.category,
-                )
+                for title in dict.fromkeys((finding.title, *finding.titles)):
+                    rule = rule or first_match(
+                        rules,
+                        title=title,
+                        file_path=finding.file_path,
+                        dimensions=finding.compliance_dimensions,
+                        analyzer=finding.category,
+                    )
             if rule is None:
                 kept.append(finding)
                 continue

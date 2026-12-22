@@ -51,15 +51,15 @@ def _every_gap_an_analyzer_can_raise() -> list[tuple[str, str, list[str]]]:
                 continue
             if isinstance(impact, ast.Constant) and impact.value != "gap":
                 continue
-            if isinstance(title, ast.Constant):
-                text = str(title.value)
-            elif isinstance(title, ast.JoinedStr):
-                text = "".join(str(v.value) if isinstance(v, ast.Constant) else "X" for v in title.values)
-            else:
-                continue  # a helper passing its own `title` argument through
+            texts = [
+                str(one.value) if isinstance(one, ast.Constant)
+                else "".join(str(v.value) if isinstance(v, ast.Constant) else "X" for v in one.values)
+                for one in ([title.body, title.orelse] if isinstance(title, ast.IfExp) else [title])
+                if isinstance(one, (ast.Constant, ast.JoinedStr))
+            ]  # empty for a helper that passes its own `title` argument through
             dims = keywords.get("compliance_dimensions") or keywords.get("dims")
             dim_list = [str(e.value) for e in dims.elts if isinstance(e, ast.Constant)] if isinstance(dims, ast.List) else []
-            found.append((path.stem, text, dim_list))
+            found += [(path.stem, text, dim_list) for text in texts]
     return found
 
 
@@ -83,6 +83,10 @@ def test_every_gap_an_analyzer_can_raise_has_its_own_advice() -> None:
         ("Conversational AI surface with no Art. 50(1) AI-interaction disclosure", "article_50_transparency", "chatting with an AI", "C2PA"),
         ("Synthetic content generated with no Art. 50(2) machine-readable marking", "article_50_transparency", "C2PA", "chatting"),
         ("Silent error swallowing in agent chain", "agent_cascade", "Catch only the errors", "max_iterations"),
+        ("No inter-step validation in multi-agent system", "agent_cascade", "Validate each step", "max_iterations"),
+        ("No check found between agent or chain steps", "agent_cascade", "Validate each step", "max_iterations"),
+        ("No step limit found for the agent or chain", "agent_cascade", "max_steps", "Validate each step"),
+        ("Agent or chain called in a loop without a limit", "agent_cascade", "max_steps", "Validate each step"),
         (".env file not in .gitignore", "security_controls", ".gitignore", "eval"),
         ("Missing USER directive", "cicd_dockerfile", "non-root user", ".mcp.json"),
         ("No explicit permissions: key", "cicd_dockerfile", "permissions:", "Dockerfile"),

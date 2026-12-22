@@ -45,6 +45,7 @@ from scanner.analyzers.security_controls import analyze_security_controls
 from scanner.analyzers.terraform import analyze_terraform
 from scanner.analyzers.test_suite import analyze_test_suite
 from scanner.data.agentic_taxonomy import CompoundRiskType, ThreatCategory
+from scanner.data.asi import asi_for_finding
 from scanner.data.role_obligations import (
     ROLE_DEPLOYER,
     ROLE_PRODUCT_MANUFACTURER,
@@ -191,6 +192,15 @@ def _apply_default_taxonomy_tags(findings: list[Finding]) -> list[Finding]:
     return findings
 
 
+def _apply_owasp_labels(results: list[AnalyzerResult]) -> None:
+    """Name the OWASP agentic risk each gap is about."""
+    agents = next((r.metadata.get("agents", "") for r in results if r.analyzer_id == "agent_cascade"), "")
+    for result in results:
+        for f in result.findings:
+            if f.compliance_impact == "gap":
+                f.owasp_asi = asi_for_finding(f.id, agents)
+
+
 def _attach_incident_grounding(findings: list[Finding], limit: int = 3) -> list[Finding]:
     """Ground gap findings in real-world incidents from the vendored corpus.
 
@@ -269,6 +279,7 @@ def run_all_analyzers(ctx: AnalyzerContext) -> list[AnalyzerResult]:
     from scanner import obligations
 
     results = [_execute_analyzer(aid, ctx) for aid in ANALYZER_REGISTRY]
+    _apply_owasp_labels(results)
     for r in results:
         _apply_default_taxonomy_tags(r.findings)
         _attach_incident_grounding(r.findings)
